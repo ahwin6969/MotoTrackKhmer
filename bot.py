@@ -4,7 +4,7 @@ from flask import Flask, send_from_directory, abort
 import sqlite3
 from datetime import datetime
 from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 
 from export_map import build_map
 
@@ -59,10 +59,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     user_id = update.effective_user.id
+    keyboard = ReplyKeyboardMarkup(
+        [[KeyboardButton("📍 ផ្ញើទីតាំងបច្ចុប្បន្ន", request_location=True)]],
+        resize_keyboard=True,
+    )
     await update.message.reply_text(
-        f"សួស្តី! 👋\n"
+      f"សួស្តី! 👋\n\n"
         f"ID គណនីរបស់អ្នកគឺ: {user_id}\n\n"
-        f"សូមផ្ញើទីតាំង (Location) របស់អ្នក ដើម្បីរក្សាទុក និងទទួលបាន Link ផែនទីផ្ទាល់ខ្លួនដាច់ដោយឡែករបស់អ្នក។"
+        f"សូមចុចប៊ូតុងខាងក្រោម ឬផ្ញើទីតាំង (Location) របស់អ្នក ដើម្បីរក្សាទុក និងទទួលបាន Link ផែនទីផ្ទាល់ខ្លួនដាច់ដោយឡែករបស់អ្នក។",
+        reply_markup=keyboard,
     )
 
 
