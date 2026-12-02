@@ -123,7 +123,7 @@ def start_web_server():
   web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 def main() -> None:
-    token = os.environ.get("BOT_TOKEN")
+    token = (os.environ.get("BOT_TOKEN") or "").strip()
     if not token:
         raise RuntimeError("កំណត់ $env:BOT_TOKEN ជាមុនសិន")
 
