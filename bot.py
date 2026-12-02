@@ -1,4 +1,6 @@
 import os
+import threading
+from flask import Flask, send_from_directory, abort
 import sqlite3
 from datetime import datetime
 from telegram import Update
@@ -96,7 +98,24 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"🗺️ ផែនទីផ្ទាល់ខ្លួនរបស់អ្នក:\n{user_map_url}"
         f"{map_status_note}"
     )
+web_app = Flask(__name__)
 
+
+@web_app.get("/")
+def health_check():
+  return "MotoTrackKhmer is running", 200
+
+
+@web_app.get("/<path:filename>")
+def serve_map_file(filename):
+  if not filename.endswith(".html") or "/" in filename or "\\" in filename:
+    abort(404)
+  return send_from_directory(".", filename)
+
+
+def start_web_server():
+  port = int(os.environ.get("PORT", 10000))
+  web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 def main() -> None:
     token = os.environ.get("BOT_TOKEN")
@@ -108,7 +127,7 @@ def main() -> None:
     app = ApplicationBuilder().token(token).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.LOCATION, handle_location))
-
+    threading.Thread(target=start_web_server, daemon=True).start()
     print("Bot is running...")
     app.run_polling()
 
