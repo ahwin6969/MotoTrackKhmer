@@ -1,300 +1,706 @@
 from __future__ import annotations
 
+import argparse
+from datetime import datetime
 import html
 import json
 import os
+from pathlib import Path
 import sqlite3
 import tempfile
-from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
 
-DB_PATH = Path(os.environ.get("DB_PATH", "tada_rider_map.db"))
-OUTPUT_DIR = Path(".")
+DEFAULT_DB_PATH = Path("tada_rider_map.db")
+DEFAULT_OUTPUT_DIR = Path(".")
+DEFAULT_USER_ID = 7649619488
+CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
 
 
-def _get_user_pins(user_id: int, db_path: Path = DB_PATH) -> list[dict]:
-    """ទាញយក Pin ទាំងអស់របស់ user_id តាមលំដាប់ពេលវេលា (រក្សា Pin ចាស់ទាំងអស់)។"""
-    if not db_path.exists():
-        return []
+def parse_cambodia_datetime(timestamp_value: Any) -> datetime | None:
+    """បំលែង timestamp ទៅជា datetime តាមម៉ោងកម្ពុជា (UTC+7)។"""
+    if not timestamp_value:
+        return None
 
-    conn = sqlite3.connect(db_path, timeout=15.0)
-    conn.row_factory = sqlite3.Row
+    raw_ts = str(timestamp_value).strip()
+    dt: datetime | None = None
+
     try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT id, latitude, longitude, timestamp
-            FROM locations
-            WHERE user_id = ?
-            ORDER BY id ASC
-            """,
-            (user_id,),
-        )
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S"):
+            try:
+                dt = datetime.strptime(raw_ts, fmt)
+                break
+            except ValueError:
+                continue
 
-    total = len(rows)
-    pins: list[dict] = []
-    for idx, row in enumerate(rows, start=1):
-        pins.append(
+    if dt is None:
+        return None
+
+    if dt.tzinfo is not None:
+        return dt.astimezone(CAMBODIA_TZ)
+    return dt.replace(tzinfo=CAMBODIA_TZ)
+
+
+def classify_time_period(timestamp_value: Any) -> dict[str, str]:
+    """កំណត់ពណ៌ និងស្លាកតាមម៉ោង (UTC+7) ពី timestamp របស់ទិន្នន័យ។"""
+    dt = parse_cambodia_datetime(timestamp_value)
+    if dt is None:
+        return {
+            "label": "មិនស្គាល់ម៉ោង",
+            "color_name": "ស",
+            "hex": "#FFFFFF",
+            "emoji": "⚪",
+        }
+
+    hour = dt.hour
+    if 6 <= hour < 12:
+        return {
+            "label": "ពេលព្រឹក (6:00 AM – 11:59 AM)",
+            "color_name": "ស",
+            "hex": "#FFFFFF",
+            "emoji": "⚪",
+        }
+    if 12 <= hour < 16:
+        return {
+            "label": "ពេលរសៀល (12:00 PM – 3:59 PM)",
+            "color_name": "លឿង",
+            "hex": "#FFD54F",
+            "emoji": "🟡",
+        }
+    if 16 <= hour < 18:
+        return {
+            "label": "ពេលល្ងាច (4:00 PM – 5:59 PM)",
+            "color_name": "ប្រផេះ",
+            "hex": "#9E9E9E",
+            "emoji": "🩶",
+        }
+    return {
+        "label": "ពេលយប់ – ទៀបភ្លឺ (6:00 PM – 5:59 AM)",
+        "color_name": "ខ្មៅ",
+        "hex": "#121212",
+        "emoji": "⚫",
+    }
+
+
+def ensure_indexes(conn: sqlite3.Connection) -> None:
+    """បង្កើត Index លើតារាង locations និងកំណត់ WAL mode ដើម្បីស្ថិតស្ថេរ និងលឿន។"""
+    table_exists = conn.execute(
+        """
+        SELECT 1
+        FROM sqlite_master
+        WHERE type = 'table' AND name = 'locations'
+        """
+    ).fetchone()
+    if not table_exists:
+        return
+
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_locations_user_id ON locations(user_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id)"
+    )
+    conn.commit()
+
+
+def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str, Any]]:
+    """ទាញទិន្នន័យទីតាំងចាស់-ថ្មីរបស់ user ពី SQLite ដោយរក្សាលំដាប់ និងត្រងកូអរដោនេ។"""
+    if not db_path.exists():
+        raise FileNotFoundError(f"រកមិនឃើញឯកសារមូលដ្ឋានទិន្នន័យ៖ {db_path}")
+
+    query = """
+        SELECT id, user_id, latitude, longitude, timestamp
+        FROM locations
+    """
+    params: list[Any] = []
+    if user_id is not None:
+        query += " WHERE user_id = ?"
+        params.append(user_id)
+    query += " ORDER BY id ASC"
+
+    with sqlite3.connect(db_path, timeout=15.0) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_indexes(conn)
+        cursor = conn.cursor()
+        cursor.execute(query, params)
+        rows = cursor.fetchall()
+
+    valid_points: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            lat = float(row["latitude"])
+            lon = float(row["longitude"])
+        except (TypeError, ValueError):
+            continue
+
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            continue
+        if lat == 0.0 and lon == 0.0:
+            continue
+
+        dt = parse_cambodia_datetime(row["timestamp"])
+        date_str = dt.strftime("%Y-%m-%d") if dt is not None else ""
+        formatted_ts = dt.strftime("%Y-%m-%d %H:%M:%S") if dt is not None else str(row["timestamp"] or "")
+        period = classify_time_period(row["timestamp"])
+        valid_points.append(
             {
-                "id": int(row["id"]),
-                "number": idx,
-                "lat": float(row["latitude"]),
-                "lon": float(row["longitude"]),
-                "timestamp": str(row["timestamp"]),
-                "is_latest": idx == total,
+                "id": row["id"],
+                "user_id": row["user_id"],
+                "lat": lat,
+                "lon": lon,
+                "timestamp": formatted_ts,
+                "date": date_str,
+                "label": period["label"],
+                "hex": period["hex"],
+                "emoji": period["emoji"],
             }
         )
-    return pins
+
+    return valid_points
 
 
-def _write_text_atomic(target_path: Path, content: str) -> None:
-    """សរសេរ file HTML ដោយប្រើ tempfile + os.replace ការពារ file ដាច់ ឬខូច។"""
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target_path.stem}_",
-        suffix=".tmp",
-        dir=str(target_path.parent),
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        tmp_path.write_text(content, encoding="utf-8")
-        os.replace(tmp_path, target_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+def _safe_json_for_script(data: Any) -> str:
+    """ការពារការបិទ tag </script> ដោយចៃដន្យក្នុង JSON។"""
+    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
 
 
-def _render_map_html(user_id: int, pins: list[dict]) -> str:
-    """បង្កើត HTML ផែនទី Leaflet ដែលបង្ហាញ Pin ទាំងអស់របស់ user_id និងមានតែប៊ូតុង «⚙️ កំណត់»។"""
-    safe_user_id = html.escape(str(user_id))
-    # ការពារ XSS ពេលបញ្ចូល JSON ទៅក្នុង <script>
-    pins_json = json.dumps(pins, ensure_ascii=False).replace("<", "\\u003c")
-
-    default_lat = pins[-1]["lat"] if pins else 11.5564
-    default_lon = pins[-1]["lon"] if pins else 104.9282
+def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
+    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដែលបង្ហាញតែផែនទី និងប៊ូតុងកំណត់នៅខាងលើ។"""
+    title_target = f"User {user_id}" if user_id is not None else "All Riders"
+    safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
+    points_json = _safe_json_for_script(points)
 
     return f"""<!DOCTYPE html>
 <html lang="km">
 <head>
-  <meta charset="UTF-8" />
+  <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ផែនទីផ្ទាល់ខ្លួន #{safe_user_id} - MotoTrackKhmer</title>
+  <title>{safe_title}</title>
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
     crossorigin=""
   />
   <style>
-    * {{
-      box-sizing: border-box;
-    }}
     html, body, #map {{
-      width: 100%;
       height: 100%;
+      width: 100%;
       margin: 0;
       padding: 0;
-      font-family: system-ui, -apple-system, "Noto Sans Khmer", sans-serif;
     }}
-    .settings-btn {{
-      position: fixed;
-      top: 14px;
-      right: 14px;
-      z-index: 1000;
-      background: #ffffff;
-      color: #111827;
-      border: 1px solid #d1d5db;
-      border-radius: 10px;
-      padding: 9px 14px;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
-    }}
-    .settings-btn:hover {{
-      background: #f3f4f6;
-    }}
-    .settings-panel {{
-      display: none;
-      position: fixed;
-      top: 60px;
-      right: 14px;
-      z-index: 1000;
-      width: 250px;
-      background: #ffffff;
-      color: #111827;
-      border: 1px solid #e5e7eb;
-      border-radius: 12px;
-      padding: 14px;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+    .setting-btn {{
+      background: rgba(30, 41, 59, 0.96);
+      color: #ffffff;
+      border: 1px solid #0f172a;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-family: "Noto Sans Khmer", sans-serif;
       font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
     }}
-    .settings-panel.open {{
+    .setting-btn:hover {{
+      background: #0f172a;
+    }}
+    .settings-drawer {{
+      display: none;
+      background: rgba(255, 255, 255, 0.98);
+      padding: 12px 14px;
+      border-radius: 10px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12.5px;
+      color: #111827;
+      width: 270px;
+      max-width: 86vw;
+      border-top: 3px solid #1e293b;
+      margin-top: 6px;
+    }}
+    .settings-drawer.open {{
       display: block;
     }}
-    .settings-title {{
-      font-weight: 700;
-      margin-bottom: 10px;
-      font-size: 14px;
-    }}
-    .settings-row {{
+    .drawer-header {{
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 6px 0;
-      border-bottom: 1px solid #f3f4f6;
-    }}
-    .settings-row:last-child {{
-      border-bottom: none;
-    }}
-    .focus-btn {{
-      margin-top: 10px;
-      width: 100%;
-      padding: 8px 10px;
-      border: none;
-      border-radius: 8px;
-      background: #2563eb;
-      color: #ffffff;
-      font-weight: 600;
-      font-size: 13px;
-      cursor: pointer;
-    }}
-    .focus-btn:hover {{
-      background: #1d4ed8;
+      font-weight: 700;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #e2e8f0;
     }}
     .pin-badge {{
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-width: 26px;
-      height: 26px;
-      padding: 0 6px;
+      background: #e0f2fe;
+      color: #075985;
+      padding: 2px 8px;
       border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+    }}
+    .drawer-row {{
+      margin-bottom: 8px;
+    }}
+    .drawer-row label {{
+      display: block;
+      font-weight: 700;
+      margin-bottom: 4px;
+      font-size: 12px;
+    }}
+    .settings-drawer select {{
+      width: 100%;
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #cbd5e1;
+      background: #fff;
+    }}
+    .pin-meta {{
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 12px;
+      line-height: 1.5;
+      margin-bottom: 8px;
+      color: #334155;
+    }}
+    .card-actions {{
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }}
+    .btn-delete {{
+      flex: 1;
+      background: #dc2626;
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-family: "Noto Sans Khmer", sans-serif;
       font-size: 12px;
       font-weight: 700;
-      color: #ffffff;
-      background: #2563eb;
-      border: 2px solid #ffffff;
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+      cursor: pointer;
     }}
-    .pin-badge.latest {{
-      background: #dc2626;
-      min-width: 30px;
-      height: 30px;
-      font-size: 13px;
+    .btn-delete:hover:not(:disabled) {{
+      background: #b91c1c;
+    }}
+    .btn-delete:disabled {{
+      opacity: 0.45;
+      cursor: not-allowed;
+    }}
+    .btn-secondary {{
+      background: #f1f5f9;
+      color: #1e293b;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12px;
+      cursor: pointer;
+    }}
+    .btn-secondary:hover {{
+      background: #e2e8f0;
+    }}
+    .status-note {{
+      margin-top: 7px;
+      font-size: 11.5px;
+      color: #475569;
+      line-height: 1.4;
+    }}
+    .legend {{
+      background: rgba(255, 255, 255, 0.94);
+      padding: 9px 12px;
+      border-radius: 8px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: #1f2937;
+    }}
+    .legend-title {{
+      font-weight: 700;
+      margin-bottom: 5px;
+    }}
+    .legend-item {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }}
+    .swatch {{
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      border: 1px solid #374151;
+      display: inline-block;
+      flex-shrink: 0;
     }}
   </style>
 </head>
 <body>
   <div id="map"></div>
-
-  <button id="settingsBtn" class="settings-btn" type="button">⚙️ កំណត់</button>
-
-  <div id="settingsPanel" class="settings-panel" aria-label="ការកំណត់ផែនទី">
-    <div class="settings-title">⚙️ កំណត់ផែនទី</div>
-    <div class="settings-row">
-      <span>Account ID</span>
-      <strong>{safe_user_id}</strong>
-    </div>
-    <div class="settings-row">
-      <span>ចំនួន Pin សរុប</span>
-      <strong id="totalPinsCount">0</strong>
-    </div>
-    <button id="focusLatestBtn" class="focus-btn" type="button">📍 ទៅកាន់ Pin ចុងក្រោយ</button>
-  </div>
-
-  <script
-    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-    crossorigin=""
-  ></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script>
-    (function () {{
-      const PINS = {pins_json};
-      const params = new URLSearchParams(window.location.search);
-      const queryLat = parseFloat(params.get("lat"));
-      const queryLon = parseFloat(params.get("lon"));
+    const initialPoints = {points_json};
+    const deletedPinIds = new Set();
+    let activePoints = [...initialPoints];
+    let selectedPinKey = null;
 
-      const latestPin = PINS.length > 0 ? PINS[PINS.length - 1] : null;
-      const initialLat = Number.isFinite(queryLat)
-        ? queryLat
-        : (latestPin ? latestPin.lat : {default_lat});
-      const initialLon = Number.isFinite(queryLon)
-        ? queryLon
-        : (latestPin ? latestPin.lon : {default_lon});
+    const params = new URLSearchParams(window.location.search);
+    const qLat = parseFloat(params.get("lat"));
+    const qLon = parseFloat(params.get("lon"));
 
-      const map = L.map("map").setView([initialLat, initialLon], 15);
+    let defaultCenter = [11.5564, 104.9282]; // ភ្នំពេញ
+    let defaultZoom = 13;
 
-      L.tileLayer("https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png", {{
+    if (!Number.isNaN(qLat) && !Number.isNaN(qLon)) {{
+      defaultCenter = [qLat, qLon];
+      defaultZoom = 16;
+    }} else if (activePoints.length > 0) {{
+      const last = activePoints[activePoints.length - 1];
+      defaultCenter = [last.lat, last.lon];
+      defaultZoom = 15;
+    }}
+
+    const map = L.map("map").setView(defaultCenter, defaultZoom);
+
+    L.tileLayer(
+      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
+      {{
         maxZoom: 19,
-        attribution: "&copy; OpenStreetMap contributors"
-      }}).addTo(map);
+        attribution: "Tiles &copy; Esri"
+      }}
+    ).addTo(map);
 
-      document.getElementById("totalPinsCount").textContent = String(PINS.length);
+    const markersLayer = L.layerGroup().addTo(map);
 
-      function escapeHtml(value) {{
-        return String(value)
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;")
-          .replace(/'/g, "&#39;");
+    function escapeHtml(value) {{
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }}
+
+    function getPinKey(p, fallbackIdx) {{
+      return p.id !== null && p.id !== undefined ? `id_${{p.id}}` : `idx_${{fallbackIdx}}_${{p.lat}}_${{p.lon}}`;
+    }}
+
+    function getVisiblePoints() {{
+      const selectedDate = document.getElementById("dateFilter")?.value || "ALL";
+      return activePoints.filter((p, idx) => {{
+        const key = getPinKey(p, idx);
+        if (deletedPinIds.has(key)) return false;
+        if (selectedDate !== "ALL" && p.date !== selectedDate) return false;
+        return true;
+      }});
+    }}
+
+    function refreshDateOptions() {{
+      const selectEl = document.getElementById("dateFilter");
+      if (!selectEl) return;
+      const prevValue = selectEl.value;
+      const remainingAll = activePoints.filter((p, idx) => !deletedPinIds.has(getPinKey(p, idx)));
+      const uniqueDates = [...new Set(remainingAll.map(p => p.date).filter(Boolean))].sort().reverse();
+
+      selectEl.innerHTML = [
+        `<option value="ALL">ថ្ងៃទាំងអស់ (${{remainingAll.length}})</option>`,
+        ...uniqueDates.map(d => {{
+          const count = remainingAll.filter(p => p.date === d).length;
+          return `<option value="${{escapeHtml(d)}}">${{escapeHtml(d)}} (${{count}})</option>`;
+        }})
+      ].join("");
+
+      if ([...selectEl.options].some(opt => opt.value === prevValue)) {{
+        selectEl.value = prevValue;
+      }} else {{
+        selectEl.value = "ALL";
+      }}
+    }}
+
+    function updateSettingsDrawer(visiblePoints) {{
+      const pinSelect = document.getElementById("pinSelect");
+      const pinMeta = document.getElementById("pinMeta");
+      const deleteBtn = document.getElementById("deletePinBtn");
+      const countBadge = document.getElementById("pinCountBadge");
+      const statusNote = document.getElementById("statusNote");
+
+      if (!pinSelect || !pinMeta || !deleteBtn || !countBadge) return;
+
+      countBadge.textContent = `សល់ ${{visiblePoints.length}} Pin`;
+
+      if (visiblePoints.length === 0) {{
+        pinSelect.innerHTML = `<option value="">-- គ្មាន Pin សម្រាប់លុប --</option>`;
+        pinMeta.textContent = "មិនមាន Pin ណាមួយកំពុងបង្ហាញលើផែនទីទេ។";
+        deleteBtn.disabled = true;
+        if (statusNote) {{
+          statusNote.textContent = `លុបបណ្តោះអាសន្ន: ${{deletedPinIds.size}} Pin`;
+        }}
+        return;
       }}
 
-      // បង្ហាញ Pin ទាំងអស់របស់ user_id (ទាំងចាស់ និងថ្មី) ដោយគ្មាន PolyLine
-      PINS.forEach(function (pin) {{
-        const icon = L.divIcon({{
-          className: "",
-          html: '<div class="pin-badge ' + (pin.is_latest ? "latest" : "") + '">#' + escapeHtml(pin.number) + "</div>",
-          iconSize: pin.is_latest ? [30, 30] : [26, 26],
-          iconAnchor: pin.is_latest ? [15, 15] : [13, 13]
+      const keyed = visiblePoints.map((p) => ({{
+        key: getPinKey(p, activePoints.indexOf(p)),
+        point: p,
+        originalIndex: activePoints.indexOf(p)
+      }}));
+
+      if (!selectedPinKey || !keyed.some(item => item.key === selectedPinKey)) {{
+        selectedPinKey = keyed[keyed.length - 1].key;
+      }}
+
+      pinSelect.innerHTML = keyed
+        .slice()
+        .reverse()
+        .map(item => {{
+          const idLabel = item.point.id ?? `#${{item.originalIndex + 1}}`;
+          const tsLabel = item.point.timestamp || "គ្មានម៉ោង";
+          return `<option value="${{escapeHtml(item.key)}}">Pin ID: ${{escapeHtml(idLabel)}} | ${{escapeHtml(tsLabel)}}</option>`;
+        }})
+        .join("");
+
+      pinSelect.value = selectedPinKey;
+      deleteBtn.disabled = false;
+
+      const currentItem = keyed.find(item => item.key === selectedPinKey) || keyed[keyed.length - 1];
+      const pt = currentItem.point;
+      pinMeta.innerHTML = `
+        <strong>ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}} | <strong>User:</strong> ${{escapeHtml(pt.user_id ?? "N/A")}}<br/>
+        <strong>ម៉ោង:</strong> ${{escapeHtml(pt.timestamp || "N/A")}}<br/>
+        <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}
+      `;
+
+      if (statusNote) {{
+        statusNote.textContent = `លុបបណ្តោះអាសន្ន: ${{deletedPinIds.size}} Pin (រក្សា Pin ចាស់ៗរបស់ user ដដែល)`;
+      }}
+    }}
+
+    function renderMarkers() {{
+      markersLayer.clearLayers();
+      const visiblePoints = getVisiblePoints();
+
+      visiblePoints.forEach((p, idx) => {{
+        const origIdx = activePoints.indexOf(p);
+        const pinKey = getPinKey(p, origIdx);
+        const isLatest = idx === visiblePoints.length - 1;
+        const isSelected = pinKey === selectedPinKey;
+
+        const marker = L.circleMarker([p.lat, p.lon], {{
+          radius: isLatest ? 9 : (isSelected ? 8 : 6),
+          color: isSelected ? "#2563EB" : (isLatest ? "#DC2626" : "#111827"),
+          weight: (isLatest || isSelected) ? 3 : 1.5,
+          fillColor: p.hex,
+          fillOpacity: 0.92
         }});
 
-        const marker = L.marker([pin.lat, pin.lon], {{ icon: icon }}).addTo(map);
-        const labelText = pin.is_latest ? "Pin ថ្មីចុងក្រោយ #" + pin.number : "Pin #" + pin.number;
-        const popupHtml =
-          "<div>" +
-          "<strong>" + escapeHtml(labelText) + "</strong><br/>" +
-          "ម៉ោង៖ " + escapeHtml(pin.timestamp) + "<br/>" +
-          "កូអរដោនេ៖ " + Number(pin.lat).toFixed(6) + ", " + Number(pin.lon).toFixed(6) +
-          "</div>";
+        marker.bindPopup(
+          `<div>
+            <strong>${{escapeHtml(p.emoji)}} ${{escapeHtml(p.label)}}</strong><br/>
+            ID Pin៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>
+            ម៉ោង៖ ${{escapeHtml(p.timestamp || "N/A")}}<br/>
+            ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}<br/>
+            ចំណុចទី៖ #${{idx + 1}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
+          </div>`
+        );
 
-        marker.bindPopup(popupHtml);
+        marker.on("click", () => {{
+          selectedPinKey = pinKey;
+          updateSettingsDrawer(visiblePoints);
+        }});
+
+        marker.addTo(markersLayer);
       }});
 
-      const settingsBtn = document.getElementById("settingsBtn");
-      const settingsPanel = document.getElementById("settingsPanel");
-      const focusLatestBtn = document.getElementById("focusLatestBtn");
+      updateSettingsDrawer(visiblePoints);
+    }}
 
-      settingsBtn.addEventListener("click", function (event) {{
-        event.stopPropagation();
-        settingsPanel.classList.toggle("open");
+    const topControl = L.control({{ position: "topright" }});
+    topControl.onAdd = function () {{
+      const wrapper = L.DomUtil.create("div", "");
+      L.DomEvent.disableClickPropagation(wrapper);
+
+      wrapper.innerHTML = `
+        <button type="button" class="setting-btn" id="toggleSettingBtn">⚙️ កំណត់</button>
+        <div class="settings-drawer" id="settingsDrawer">
+          <div class="drawer-header">
+            <span>⚙️ កំណត់ & លុប Pin</span>
+            <span class="pin-badge" id="pinCountBadge">សល់ 0 Pin</span>
+          </div>
+          <div class="drawer-row">
+            <label for="dateFilter">ត្រងតាមថ្ងៃ</label>
+            <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (${{activePoints.length}})</option></select>
+          </div>
+          <div class="drawer-row">
+            <label for="pinSelect">ជ្រើស Pin</label>
+            <select id="pinSelect"></select>
+          </div>
+          <div class="pin-meta" id="pinMeta">កំពុងផ្ទុកទិន្នន័យ Pin...</div>
+          <div class="card-actions">
+            <button type="button" class="btn-delete" id="deletePinBtn">🗑️ លុប Pin</button>
+            <button type="button" class="btn-secondary" id="restorePinsBtn" title="យក Pin ដែលបានលុបមកវិញ">↩️ យកមកវិញ</button>
+            <button type="button" class="btn-secondary" id="exportJsonBtn" title="ទាញយកទិន្នន័យ Pin ដែលនៅសល់">💾 JSON</button>
+          </div>
+          <div class="status-note" id="statusNote"></div>
+        </div>
+      `;
+
+      wrapper.querySelector("#toggleSettingBtn").addEventListener("click", () => {{
+        const drawer = wrapper.querySelector("#settingsDrawer");
+        drawer.classList.toggle("open");
       }});
 
-      document.addEventListener("click", function (event) {{
-        if (!settingsPanel.contains(event.target) && event.target !== settingsBtn) {{
-          settingsPanel.classList.remove("open");
+      wrapper.querySelector("#dateFilter").addEventListener("change", () => {{
+        renderMarkers();
+        const visiblePoints = getVisiblePoints();
+        if (visiblePoints.length > 0) {{
+          const last = visiblePoints[visiblePoints.length - 1];
+          map.setView([last.lat, last.lon], 15);
         }}
       }});
 
-      focusLatestBtn.addEventListener("click", function () {{
-        const targetLat = latestPin ? latestPin.lat : initialLat;
-        const targetLon = latestPin ? latestPin.lon : initialLon;
-        map.setView([targetLat, targetLon], 16);
-        settingsPanel.classList.remove("open");
+      wrapper.querySelector("#pinSelect").addEventListener("change", (e) => {{
+        selectedPinKey = e.target.value;
+        renderMarkers();
+        const visiblePoints = getVisiblePoints();
+        const chosen = visiblePoints.find((p) => getPinKey(p, activePoints.indexOf(p)) === selectedPinKey);
+        if (chosen) {{
+          map.setView([chosen.lat, chosen.lon], 16);
+        }}
       }});
-    }})();
+
+      wrapper.querySelector("#deletePinBtn").addEventListener("click", () => {{
+        if (!selectedPinKey) return;
+        deletedPinIds.add(selectedPinKey);
+        selectedPinKey = null;
+        refreshDateOptions();
+        renderMarkers();
+      }});
+
+      wrapper.querySelector("#restorePinsBtn").addEventListener("click", () => {{
+        deletedPinIds.clear();
+        selectedPinKey = null;
+        refreshDateOptions();
+        renderMarkers();
+      }});
+
+      wrapper.querySelector("#exportJsonBtn").addEventListener("click", () => {{
+        const remainingAll = activePoints.filter((p, idx) => !deletedPinIds.has(getPinKey(p, idx)));
+        const blob = new Blob([JSON.stringify(remainingAll, null, 2)], {{ type: "application/json" }});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "remaining_pins.json";
+        a.click();
+        URL.revokeObjectURL(url);
+      }});
+
+      return wrapper;
+    }};
+    topControl.addTo(map);
+
+    refreshDateOptions();
+    renderMarkers();
+
+    const legend = L.control({{ position: "bottomright" }});
+    legend.onAdd = function () {{
+      const div = L.DomUtil.create("div", "legend");
+      div.innerHTML = `
+        <div class="legend-title">ពន្យល់ពណ៌តាមពេលវេលា (UTC+7)</div>
+        <div class="legend-item"><span class="swatch" style="background:#FFFFFF;"></span>⚪ 6:00 AM – 11:59 AM</div>
+        <div class="legend-item"><span class="swatch" style="background:#FFD54F;"></span>🟡 12:00 PM – 3:59 PM</div>
+        <div class="legend-item"><span class="swatch" style="background:#9E9E9E;"></span>🩶 4:00 PM – 5:59 PM</div>
+        <div class="legend-item"><span class="swatch" style="background:#121212;"></span>⚫ 6:00 PM – 5:59 AM</div>
+      `;
+      return div;
+    }};
+    legend.addTo(map);
   </script>
 </body>
 </html>
 """
 
 
-def build_map(user_id: int, db_path: Path = DB_PATH, output_dir: Path = OUTPUT_DIR) -> Path:
-    """បង្កើត/Update ឯកសារ map_<user_id>.html ដោយរក្សា Pin ទាំងអស់របស់ user_id។"""
-    pins = _get_user_pins(user_id=int(user_id), db_path=db_path)
-    html_content = _render_map_html(user_id=int(user_id), pins=pins)
-    output_file = output_dir / f"map_{int(user_id)}.html"
-    _write_text_atomic(output_file, html_content)
-    return output_file
+def build_map(
+    user_id: int | None = DEFAULT_USER_ID,
+    db_path: Path | str = DEFAULT_DB_PATH,
+    output_path: Path | str | None = None,
+    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+) -> Path:
+    """បង្កើតឯកសារ HTML ផែនទីដោយប្រើ Atomic Write ដើម្បីកុំឱ្យឯកសារខូចពេលកំពុងសរសេរ។"""
+    db_file = Path(db_path)
+    out_dir = Path(output_dir)
+
+    if output_path is None:
+        filename = f"map_{user_id}.html" if user_id is not None else "map.html"
+        out_file = out_dir / filename
+    else:
+        custom_path = Path(output_path)
+        out_file = custom_path if custom_path.parent != Path(".") else out_dir / custom_path.name
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+
+    points = fetch_locations(db_file, user_id=user_id)
+    html_content = render_html(points, user_id=user_id)
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".tmp_map_", suffix=".html", dir=str(out_file.parent))
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(html_content)
+        os.replace(tmp_name, out_file)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
+
+    return out_file
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Export rider location history to Leaflet HTML map.")
+    parser.add_argument(
+        "--user-id",
+        type=int,
+        default=DEFAULT_USER_ID,
+        help="Rider user_id (ប្រើ --all-users ដើម្បីយកទាំងអស់)",
+    )
+    parser.add_argument(
+        "--all-users",
+        action="store_true",
+        help="ទាញទិន្នន័យគ្រប់ user_id ទាំងអស់",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help="ផ្លូវទៅកាន់ឯកសារ SQLite DB",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help="Folder រក្សាទុកឯកសារ HTML",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="ឈ្មោះឯកសារ HTML ទិន្នផល",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    target_user = None if args.all_users else args.user_id
+    generated = build_map(
+        user_id=target_user,
+        db_path=args.db,
+        output_path=args.out,
+        output_dir=args.out_dir,
+    )
+    print(f"បានបង្កើតផែនទីដោយជោគជ័យ៖ {generated}")
