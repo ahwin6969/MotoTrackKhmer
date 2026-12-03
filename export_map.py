@@ -15,15 +15,10 @@ DEFAULT_USER_ID = 7649619488
 CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
 
 
-def classify_time_period(timestamp_value: Any) -> dict[str, str]:
-    """កំណត់ពណ៌ និងស្លាកតាមម៉ោង (UTC+7) ពី timestamp របស់ទិន្នន័យ។"""
+def parse_cambodia_datetime(timestamp_value: Any) -> datetime | None:
+    """បំលែង timestamp ទៅជា datetime តាមម៉ោងកម្ពុជា (UTC+7)។"""
     if not timestamp_value:
-        return {
-            "label": "មិនស្គាល់ម៉ោង",
-            "color_name": "ស",
-            "hex": "#FFFFFF",
-            "emoji": "⚪",
-        }
+        return None
 
     raw_ts = str(timestamp_value).strip()
     dt: datetime | None = None
@@ -39,15 +34,23 @@ def classify_time_period(timestamp_value: Any) -> dict[str, str]:
                 continue
 
     if dt is None:
+        return None
+
+    if dt.tzinfo is not None:
+        return dt.astimezone(CAMBODIA_TZ)
+    return dt.replace(tzinfo=CAMBODIA_TZ)
+
+
+def classify_time_period(timestamp_value: Any) -> dict[str, str]:
+    """កំណត់ពណ៌ និងស្លាកតាមម៉ោង (UTC+7) ពី timestamp របស់ទិន្នន័យ។"""
+    dt = parse_cambodia_datetime(timestamp_value)
+    if dt is None:
         return {
             "label": "មិនស្គាល់ម៉ោង",
             "color_name": "ស",
             "hex": "#FFFFFF",
             "emoji": "⚪",
         }
-
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(CAMBODIA_TZ)
 
     hour = dt.hour
     if 6 <= hour < 12:
@@ -133,6 +136,8 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
         if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
             continue
 
+        dt = parse_cambodia_datetime(row["timestamp"])
+        date_str = dt.strftime("%Y-%m-%d") if dt is not None else ""
         period = classify_time_period(row["timestamp"])
         valid_points.append(
             {
@@ -141,6 +146,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
                 "lat": lat,
                 "lon": lon,
                 "timestamp": str(row["timestamp"] or ""),
+                "date": date_str,
                 "label": period["label"],
                 "hex": period["hex"],
                 "emoji": period["emoji"],
@@ -151,7 +157,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
 
 
 def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
-    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដោយបង្ហាញតែចំណុចទីតាំង និងការគ្រប់គ្រង URL query។"""
+    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដោយមានប៊ូតុងទៅរកទីតាំងចុងក្រោយ និងត្រងតាមថ្ងៃ។"""
     title_target = f"User {user_id}" if user_id is not None else "All Riders"
     safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
     points_json = json.dumps(points, ensure_ascii=False)
@@ -174,6 +180,45 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       width: 100%;
       margin: 0;
       padding: 0;
+    }}
+    .control-panel {{
+      background: rgba(255, 255, 255, 0.96);
+      padding: 10px 12px;
+      border-radius: 8px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 13px;
+      color: #1f2937;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }}
+    .control-panel label {{
+      font-weight: 700;
+    }}
+    .control-panel select,
+    .control-panel button {{
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 13px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      color: #111827;
+      cursor: pointer;
+    }}
+    .control-panel button.primary-btn {{
+      background: #dc2626;
+      color: #ffffff;
+      border-color: #b91c1c;
+      font-weight: 700;
+    }}
+    .control-panel button.primary-btn:hover {{
+      background: #b91c1c;
+    }}
+    .control-panel button:hover {{
+      background: #f3f4f6;
     }}
     .legend {{
       background: rgba(255, 255, 255, 0.94);
@@ -208,7 +253,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
   <div id="map"></div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script>
-    const points = {points_json};
+    const allPoints = {points_json};
     const params = new URLSearchParams(window.location.search);
     const qLat = parseFloat(params.get("lat"));
     const qLon = parseFloat(params.get("lon"));
@@ -219,8 +264,8 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     if (!Number.isNaN(qLat) && !Number.isNaN(qLon)) {{
       defaultCenter = [qLat, qLon];
       defaultZoom = 16;
-    }} else if (points.length > 0) {{
-      const last = points[points.length - 1];
+    }} else if (allPoints.length > 0) {{
+      const last = allPoints[allPoints.length - 1];
       defaultCenter = [last.lat, last.lon];
       defaultZoom = 15;
     }}
@@ -235,27 +280,92 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       }}
     ).addTo(map);
 
-    points.forEach((p, idx) => {{
-      const isLatest = idx === points.length - 1;
-      const marker = L.circleMarker([p.lat, p.lon], {{
-        radius: isLatest ? 9 : 6,
-        color: isLatest ? "#DC2626" : "#111827",
-        weight: isLatest ? 3 : 1.5,
-        fillColor: p.hex,
-        fillOpacity: 0.92
-      }}).addTo(map);
+    const markersLayer = L.layerGroup().addTo(map);
+    let currentFilteredPoints = [...allPoints];
 
-      const safeTs = p.timestamp ? p.timestamp.replace(/</g, "&lt;") : "N/A";
-      const safeLabel = p.label.replace(/</g, "&lt;");
-      marker.bindPopup(
-        `<div>
-          <strong>${{p.emoji}} ${{safeLabel}}</strong><br/>
-          ម៉ោង៖ ${{safeTs}}<br/>
-          ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}<br/>
-          ចំណុចទី៖ #${{idx + 1}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
-        </div>`
-      );
-    }});
+    function renderMarkers(points) {{
+      markersLayer.clearLayers();
+      currentFilteredPoints = points;
+
+      points.forEach((p, idx) => {{
+        const isLatest = idx === points.length - 1;
+        const marker = L.circleMarker([p.lat, p.lon], {{
+          radius: isLatest ? 9 : 6,
+          color: isLatest ? "#DC2626" : "#111827",
+          weight: isLatest ? 3 : 1.5,
+          fillColor: p.hex,
+          fillOpacity: 0.92
+        }});
+
+        const safeTs = p.timestamp ? p.timestamp.replace(/</g, "&lt;") : "N/A";
+        const safeLabel = p.label.replace(/</g, "&lt;");
+        marker.bindPopup(
+          `<div>
+            <strong>${{p.emoji}} ${{safeLabel}}</strong><br/>
+            ម៉ោង៖ ${{safeTs}}<br/>
+            ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}<br/>
+            ចំណុចទី៖ #${{idx + 1}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
+          </div>`
+        );
+        marker.addTo(markersLayer);
+      }});
+    }}
+
+    function jumpToLatest() {{
+      if (currentFilteredPoints.length > 0) {{
+        const latest = currentFilteredPoints[currentFilteredPoints.length - 1];
+        map.setView([latest.lat, latest.lon], 16);
+      }} else if (allPoints.length > 0) {{
+        const latest = allPoints[allPoints.length - 1];
+        map.setView([latest.lat, latest.lon], 16);
+      }}
+    }}
+
+    const uniqueDates = [...new Set(allPoints.map(p => p.date).filter(Boolean))].sort().reverse();
+
+    const topControl = L.control({{ position: "topright" }});
+    topControl.onAdd = function () {{
+      const div = L.DomUtil.create("div", "control-panel");
+      L.DomEvent.disableClickPropagation(div);
+
+      const optionsHtml = [
+        `<option value="ALL">ថ្ងៃទាំងអស់ (${{allPoints.length}})</option>`,
+        ...uniqueDates.map(d => {{
+          const count = allPoints.filter(p => p.date === d).length;
+          return `<option value="${{d}}">${{d}} (${{count}})</option>`;
+        }})
+      ].join("");
+
+      div.innerHTML = `
+        <label for="dateFilter">ត្រងតាមថ្ងៃ៖</label>
+        <select id="dateFilter">${{optionsHtml}}</select>
+        <button type="button" class="primary-btn" id="jumpLatestBtn">📍 ទីតាំងចុងក្រោយ</button>
+      `;
+
+      const selectEl = div.querySelector("#dateFilter");
+      const jumpBtn = div.querySelector("#jumpLatestBtn");
+
+      selectEl.addEventListener("change", (e) => {{
+        const selectedDate = e.target.value;
+        const filtered = selectedDate === "ALL"
+          ? allPoints
+          : allPoints.filter(p => p.date === selectedDate);
+        renderMarkers(filtered);
+        if (filtered.length > 0) {{
+          const lastInDay = filtered[filtered.length - 1];
+          map.setView([lastInDay.lat, lastInDay.lon], 15);
+        }}
+      }});
+
+      jumpBtn.addEventListener("click", () => {{
+        jumpToLatest();
+      }});
+
+      return div;
+    }};
+    topControl.addTo(map);
+
+    renderMarkers(allPoints);
 
     const legend = L.control({{ position: "bottomright" }});
     legend.onAdd = function () {{
