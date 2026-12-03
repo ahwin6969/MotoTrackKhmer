@@ -1,20 +1,35 @@
+import asyncio
 import os
-import threading
 import sqlite3
+import threading
 from datetime import datetime, timedelta
-from flask import Flask, send_from_directory, abort
+from pathlib import Path
+from flask import Flask, abort, send_from_directory
 
-from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+from db_backup import backup_db_to_telegram
 from export_map import build_map
 
-DB_PATH = os.environ.get("DB_PATH", "tada_rider_map.db")
-# ប្ដូរ URL ខាងក្រោមទៅជា domain ឬ tunnel URL របស់អ្នក (ឬកំណត់ក្នុង $env:MAP_BASE_URL)
-MAP_BASE_URL = os.environ.get("MAP_BASE_URL", "https://YOUR-DOMAIN.com").rstrip("/")
-ADMIN_USER_ID = int(os.environ.get("ADMIN_USER_ID", "7649619488"))
+DB_PATH = Path(os.environ.get("DB_PATH", "tada_rider_map.db"))
+# ប្ដូរ URL ខាងក្រោមទៅជា domain ឬ tunnel URL របស់អ្នក (ឬកំណត់ក្នុង MAP_BASE_URL)
+MAP_BASE_URL = os.environ.get("MAP_BASE_URL", "https://mototrackkhmer.onrender.com").rstrip("/")
+ADMIN_USER_ID = int(os.environ.get("ADMIN_USER_ID") or os.environ.get("ADMIN_ID") or "7649619488")
 KHQR_PATH = os.environ.get("KHQR_PATH", "khqr.png")
 TRIAL_DAYS = 3
 KH_TZ_OFFSET = timedelta(hours=7)
+
+AUTO_BACKUP_EVERY_PINS = int(os.environ.get("AUTO_BACKUP_EVERY_PINS", "25"))
+AUTO_BACKUP_INTERVAL_HOURS = float(os.environ.get("AUTO_BACKUP_INTERVAL_HOURS", "6"))
+
+_backup_lock = asyncio.Lock()
+_new_pins_since_backup = 0
 
 
 def kh_now() -> datetime:
@@ -23,8 +38,12 @@ def kh_now() -> datetime:
 
 def init_db() -> None:
     """បង្កើត table និងធានាថាមាន column user_id និង subscriptions"""
-    conn = sqlite3.connect(DB_PATH)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0)
     cursor = conn.cursor()
+
+    cursor.execute("PRAGMA journal_mode=WAL;")
+    cursor.execute("PRAGMA synchronous=NORMAL;")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS locations (
@@ -56,7 +75,7 @@ def init_db() -> None:
 
 def check_user_access(user_id: int, now: datetime) -> tuple[bool, datetime]:
     """ផ្ដល់ Free Trial ៣ ថ្ងៃសម្រាប់ user ថ្មី និងពិនិត្យសុពលភាពបច្ចុប្បន្ន"""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0)
     cursor = conn.cursor()
     cursor.execute("SELECT paid_until FROM subscriptions WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
@@ -82,7 +101,7 @@ def check_user_access(user_id: int, now: datetime) -> tuple[bool, datetime]:
 
 def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> datetime:
     """បន្ថែមថ្ងៃប្រើប្រាស់ឱ្យ target_user_id បន្ទាប់ពីបង់ប្រាក់"""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0)
     cursor = conn.cursor()
     cursor.execute("SELECT paid_until FROM subscriptions WHERE user_id = ?", (target_user_id,))
     row = cursor.fetchone()
@@ -119,7 +138,7 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
 
 def save_location(user_id: int, lat: float, lon: float, timestamp_str: str) -> None:
     """រក្សាទុកទីតាំងរបស់ user_id ចូល database"""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0)
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -130,6 +149,57 @@ def save_location(user_id: int, lat: float, lon: float, timestamp_str: str) -> N
     )
     conn.commit()
     conn.close()
+
+
+async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
+    """ហៅ backup_db_to_telegram ដោយប្រើ lock ដើម្បីកុំឱ្យផ្ញើជាន់គ្នា។"""
+    if not DB_PATH.exists():
+        return False, f"រកមិនឃើញឯកសារ DB៖ {DB_PATH}"
+
+    async with _backup_lock:
+        try:
+            await asyncio.to_thread(backup_db_to_telegram, DB_PATH, reason, True)
+            return True, "បាន Backup Database ទៅ Telegram ដោយជោគជ័យ។"
+        except Exception as exc:
+            err_msg = f"បរាជ័យក្នុងការ Backup DB៖ {exc}"
+            print(f"[DB Backup Error] {err_msg}")
+            return False, err_msg
+
+
+async def scheduled_backup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Job backup ស្វ័យប្រវត្តិតាមកាលកំណត់។"""
+    global _new_pins_since_backup
+    ok, _ = await trigger_db_backup(reason=f"every_{AUTO_BACKUP_INTERVAL_HOURS:g}h")
+    if ok:
+        _new_pins_since_backup = 0
+
+
+async def maybe_backup_after_location(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Backup ស្វ័យប្រវត្តិពេលមាន Pin ថ្មីគ្រប់ចំនួនកំណត់។"""
+    global _new_pins_since_backup
+    _new_pins_since_backup += 1
+    if AUTO_BACKUP_EVERY_PINS > 0 and _new_pins_since_backup >= AUTO_BACKUP_EVERY_PINS:
+        _new_pins_since_backup = 0
+        if context.application:
+            context.application.create_task(
+                trigger_db_backup(reason=f"every_{AUTO_BACKUP_EVERY_PINS}_pins")
+            )
+
+
+async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """សម្រាប់ Admin បញ្ជា backup DB ភ្លាមៗ៖ /backup"""
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    await update.message.reply_text("⏳ កំពុងបង្កើត snapshot និងផ្ញើ DB backup ទៅ Telegram...", protect_content=True)
+    ok, msg = await trigger_db_backup(reason="admin_command")
+    await update.message.reply_text(
+        f"✅ {msg}" if ok else f"❌ {msg}",
+        protect_content=True,
+    )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -214,6 +284,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     # 2. រក្សាទុកទីតាំងទៅក្នុង SQLite
     save_location(user_id, lat, lon, now_str)
+    await maybe_backup_after_location(context)
 
     # 3. បង្កើត/Update ផែនទីផ្ទាល់ខ្លួនដាច់ដោយឡែកសម្រាប់ user_id នេះ
     map_status_note = ""
@@ -267,7 +338,17 @@ def main() -> None:
     app = ApplicationBuilder().token(token).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("approve", approve_command))
+    app.add_handler(CommandHandler("backup", backup_command))
     app.add_handler(MessageHandler(filters.LOCATION, handle_location))
+
+    if app.job_queue and AUTO_BACKUP_INTERVAL_HOURS > 0:
+        interval_seconds = AUTO_BACKUP_INTERVAL_HOURS * 3600
+        app.job_queue.run_repeating(
+            scheduled_backup_job,
+            interval=interval_seconds,
+            first=interval_seconds,
+        )
+
     threading.Thread(target=start_web_server, daemon=True).start()
     print("Bot is running...")
     app.run_polling()
