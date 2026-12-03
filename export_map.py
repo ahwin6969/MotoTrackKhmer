@@ -80,7 +80,7 @@ def classify_time_period(timestamp_value: Any) -> dict[str, str]:
 
 
 def ensure_indexes(conn: sqlite3.Connection) -> None:
-    """បង្កើត Index លើតារាង locations ប្រសិនបើមានតារាងនោះ។"""
+    """បង្កើត Index លើតារាង locations ប្រសិនបើមានតារាងនោះ ដើម្បីបង្កើនល្បឿន query។"""
     table_exists = conn.execute(
         """
         SELECT 1
@@ -101,7 +101,7 @@ def ensure_indexes(conn: sqlite3.Connection) -> None:
 
 
 def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str, Any]]:
-    """ទាញទិន្នន័យទីតាំងពី SQLite ដោយចាប់កំហុស និងត្រងកូអរដោនេដែលត្រឹមត្រូវ។"""
+    """ទាញទិន្នន័យទីតាំងពី SQLite ដោយបង្កើត Index និងត្រងកូអរដោនេដែលត្រឹមត្រូវ។"""
     if not db_path.exists():
         raise FileNotFoundError(f"រកមិនឃើញឯកសារមូលដ្ឋានទិន្នន័យ៖ {db_path}")
 
@@ -282,7 +282,7 @@ def build_map(
     output_path: Path | str | None = None,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
 ) -> Path:
-    """បង្កើតឯកសារ HTML ផែនទីក្នុង folder ទិន្នផល និងត្រឡប់ទីតាំងឯកសារដែលបានបង្កើត។"""
+    """បង្កើតឯកសារ HTML ផែនទី និងត្រឡប់ទីតាំងឯកសារដែលបានបង្កើត។"""
     db_file = Path(db_path)
     out_dir = Path(output_dir)
 
