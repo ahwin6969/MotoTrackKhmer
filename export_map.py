@@ -10,7 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 DEFAULT_DB_PATH = Path("tada_rider_map.db")
-DEFAULT_OUTPUT_DIR = Path("exports")
+DEFAULT_OUTPUT_DIR = Path(".")
 DEFAULT_USER_ID = 7649619488
 CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
 
