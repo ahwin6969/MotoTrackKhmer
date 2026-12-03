@@ -104,7 +104,7 @@ def ensure_indexes(conn: sqlite3.Connection) -> None:
 
 
 def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str, Any]]:
-    """ទាញទិន្នន័យទីតាំងពី SQLite ដោយបង្កើត Index និងត្រងកូអរដោនេដែលត្រឹមត្រូវ។"""
+    """ទាញទិន្នន័យទីតាំងចាស់-ថ្មីរបស់ user ពី SQLite ដោយរក្សាលំដាប់ និងត្រងកូអរដោនេ។"""
     if not db_path.exists():
         raise FileNotFoundError(f"រកមិនឃើញឯកសារមូលដ្ឋានទិន្នន័យ៖ {db_path}")
 
@@ -157,7 +157,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
 
 
 def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
-    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដោយមានប៊ូតុងទៅរកទីតាំងចុងក្រោយ និងត្រងតាមថ្ងៃ។"""
+    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដោយរក្សា Pin ចាស់ៗ និងមានកាតលុប Pin ដោយខ្លួនឯង។"""
     title_target = f"User {user_id}" if user_id is not None else "All Riders"
     safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
     points_json = json.dumps(points, ensure_ascii=False)
@@ -167,7 +167,6 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="refresh" content="10" />
   <title>{safe_title}</title>
   <link
     rel="stylesheet"
@@ -193,6 +192,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       flex-wrap: wrap;
       align-items: center;
       gap: 8px;
+      max-width: 92vw;
     }}
     .control-panel label {{
       font-weight: 700;
@@ -209,16 +209,106 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       cursor: pointer;
     }}
     .control-panel button.primary-btn {{
-      background: #dc2626;
+      background: #2563eb;
       color: #ffffff;
-      border-color: #b91c1c;
+      border-color: #1d4ed8;
       font-weight: 700;
     }}
     .control-panel button.primary-btn:hover {{
-      background: #b91c1c;
+      background: #1d4ed8;
     }}
     .control-panel button:hover {{
       background: #f3f4f6;
+    }}
+    .delete-card {{
+      background: rgba(255, 255, 255, 0.97);
+      padding: 12px 14px;
+      border-radius: 10px;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 13px;
+      color: #111827;
+      width: 280px;
+      max-width: 88vw;
+      border-left: 4px solid #dc2626;
+    }}
+    .delete-card-header {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }}
+    .pin-badge {{
+      background: #fee2e2;
+      color: #991b1b;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }}
+    .delete-card select {{
+      width: 100%;
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12.5px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #cbd5e1;
+      margin-bottom: 8px;
+      background: #fff;
+    }}
+    .pin-meta {{
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 12px;
+      line-height: 1.5;
+      margin-bottom: 8px;
+      color: #334155;
+    }}
+    .card-actions {{
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }}
+    .btn-delete {{
+      flex: 1;
+      background: #dc2626;
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }}
+    .btn-delete:hover:not(:disabled) {{
+      background: #b91c1c;
+    }}
+    .btn-delete:disabled {{
+      opacity: 0.45;
+      cursor: not-allowed;
+    }}
+    .btn-secondary {{
+      background: #f1f5f9;
+      color: #1e293b;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12px;
+      cursor: pointer;
+    }}
+    .btn-secondary:hover {{
+      background: #e2e8f0;
+    }}
+    .status-note {{
+      margin-top: 7px;
+      font-size: 11.5px;
+      color: #475569;
+      line-height: 1.4;
     }}
     .legend {{
       background: rgba(255, 255, 255, 0.94);
@@ -253,7 +343,11 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
   <div id="map"></div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script>
-    const allPoints = {points_json};
+    const initialPoints = {points_json};
+    const deletedPinIds = new Set();
+    let activePoints = [...initialPoints];
+    let selectedPinKey = null;
+
     const params = new URLSearchParams(window.location.search);
     const qLat = parseFloat(params.get("lat"));
     const qLon = parseFloat(params.get("lon"));
@@ -264,8 +358,8 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     if (!Number.isNaN(qLat) && !Number.isNaN(qLon)) {{
       defaultCenter = [qLat, qLon];
       defaultZoom = 16;
-    }} else if (allPoints.length > 0) {{
-      const last = allPoints[allPoints.length - 1];
+    }} else if (activePoints.length > 0) {{
+      const last = activePoints[activePoints.length - 1];
       defaultCenter = [last.lat, last.lon];
       defaultZoom = 15;
     }}
@@ -281,18 +375,111 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     ).addTo(map);
 
     const markersLayer = L.layerGroup().addTo(map);
-    let currentFilteredPoints = [...allPoints];
 
-    function renderMarkers(points) {{
+    function getPinKey(p, fallbackIdx) {{
+      return p.id !== null && p.id !== undefined ? `id_${{p.id}}` : `idx_${{fallbackIdx}}_${{p.lat}}_${{p.lon}}`;
+    }}
+
+    function getVisiblePoints() {{
+      const selectedDate = document.getElementById("dateFilter")?.value || "ALL";
+      return activePoints.filter((p, idx) => {{
+        const key = getPinKey(p, idx);
+        if (deletedPinIds.has(key)) return false;
+        if (selectedDate !== "ALL" && p.date !== selectedDate) return false;
+        return true;
+      }});
+    }}
+
+    function refreshDateOptions() {{
+      const selectEl = document.getElementById("dateFilter");
+      if (!selectEl) return;
+      const prevValue = selectEl.value;
+      const remainingAll = activePoints.filter((p, idx) => !deletedPinIds.has(getPinKey(p, idx)));
+      const uniqueDates = [...new Set(remainingAll.map(p => p.date).filter(Boolean))].sort().reverse();
+
+      selectEl.innerHTML = [
+        `<option value="ALL">ថ្ងៃទាំងអស់ (${{remainingAll.length}})</option>`,
+        ...uniqueDates.map(d => {{
+          const count = remainingAll.filter(p => p.date === d).length;
+          return `<option value="${{d}}">${{d}} (${{count}})</option>`;
+        }})
+      ].join("");
+
+      if ([...selectEl.options].some(opt => opt.value === prevValue)) {{
+        selectEl.value = prevValue;
+      }} else {{
+        selectEl.value = "ALL";
+      }}
+    }}
+
+    function updateDeleteCard(visiblePoints) {{
+      const pinSelect = document.getElementById("pinSelect");
+      const pinMeta = document.getElementById("pinMeta");
+      const deleteBtn = document.getElementById("deletePinBtn");
+      const countBadge = document.getElementById("pinCountBadge");
+      const statusNote = document.getElementById("statusNote");
+
+      if (!pinSelect || !pinMeta || !deleteBtn || !countBadge) return;
+
+      countBadge.textContent = `សល់ ${{visiblePoints.length}} Pin`;
+
+      if (visiblePoints.length === 0) {{
+        pinSelect.innerHTML = `<option value="">-- គ្មាន Pin សម្រាប់លុប --</option>`;
+        pinMeta.textContent = "មិនមាន Pin ណាមួយកំពុងបង្ហាញលើផែនទីទេ។";
+        deleteBtn.disabled = true;
+        return;
+      }}
+
+      const keyed = visiblePoints.map((p) => ({{
+        key: getPinKey(p, activePoints.indexOf(p)),
+        point: p,
+        originalIndex: activePoints.indexOf(p)
+      }}));
+
+      if (!selectedPinKey || !keyed.some(item => item.key === selectedPinKey)) {{
+        selectedPinKey = keyed[keyed.length - 1].key;
+      }}
+
+      pinSelect.innerHTML = keyed
+        .slice()
+        .reverse()
+        .map(item => {{
+          const idLabel = item.point.id ?? `#${{item.originalIndex + 1}}`;
+          const tsLabel = item.point.timestamp || "គ្មានម៉ោង";
+          return `<option value="${{item.key}}">Pin ID: ${{idLabel}} | ${{tsLabel}}</option>`;
+        }})
+        .join("");
+
+      pinSelect.value = selectedPinKey;
+      deleteBtn.disabled = false;
+
+      const currentItem = keyed.find(item => item.key === selectedPinKey) || keyed[keyed.length - 1];
+      const pt = currentItem.point;
+      pinMeta.innerHTML = `
+        <strong>ID:</strong> ${{pt.id ?? "N/A"}} | <strong>User:</strong> ${{pt.user_id ?? "N/A"}}<br/>
+        <strong>ម៉ោង:</strong> ${{pt.timestamp || "N/A"}}<br/>
+        <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}
+      `;
+
+      if (statusNote) {{
+        statusNote.textContent = `បានលុបបណ្តោះអាសន្ន: ${{deletedPinIds.size}} Pin (រក្សា Pin ចាស់ៗរបស់ user ដដែល)`;
+      }}
+    }}
+
+    function renderMarkers() {{
       markersLayer.clearLayers();
-      currentFilteredPoints = points;
+      const visiblePoints = getVisiblePoints();
 
-      points.forEach((p, idx) => {{
-        const isLatest = idx === points.length - 1;
+      visiblePoints.forEach((p, idx) => {{
+        const origIdx = activePoints.indexOf(p);
+        const pinKey = getPinKey(p, origIdx);
+        const isLatest = idx === visiblePoints.length - 1;
+        const isSelected = pinKey === selectedPinKey;
+
         const marker = L.circleMarker([p.lat, p.lon], {{
-          radius: isLatest ? 9 : 6,
-          color: isLatest ? "#DC2626" : "#111827",
-          weight: isLatest ? 3 : 1.5,
+          radius: isLatest ? 9 : (isSelected ? 8 : 6),
+          color: isSelected ? "#2563EB" : (isLatest ? "#DC2626" : "#111827"),
+          weight: (isLatest || isSelected) ? 3 : 1.5,
           fillColor: p.hex,
           fillOpacity: 0.92
         }});
@@ -302,62 +489,53 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         marker.bindPopup(
           `<div>
             <strong>${{p.emoji}} ${{safeLabel}}</strong><br/>
+            ID Pin៖ ${{p.id ?? "N/A"}}<br/>
             ម៉ោង៖ ${{safeTs}}<br/>
             ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}<br/>
             ចំណុចទី៖ #${{idx + 1}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
           </div>`
         );
+
+        marker.on("click", () => {{
+          selectedPinKey = pinKey;
+          updateDeleteCard(visiblePoints);
+        }});
+
         marker.addTo(markersLayer);
       }});
+
+      updateDeleteCard(visiblePoints);
     }}
 
     function jumpToLatest() {{
-      if (currentFilteredPoints.length > 0) {{
-        const latest = currentFilteredPoints[currentFilteredPoints.length - 1];
-        map.setView([latest.lat, latest.lon], 16);
-      }} else if (allPoints.length > 0) {{
-        const latest = allPoints[allPoints.length - 1];
+      const visiblePoints = getVisiblePoints();
+      if (visiblePoints.length > 0) {{
+        const latest = visiblePoints[visiblePoints.length - 1];
         map.setView([latest.lat, latest.lon], 16);
       }}
     }}
-
-    const uniqueDates = [...new Set(allPoints.map(p => p.date).filter(Boolean))].sort().reverse();
 
     const topControl = L.control({{ position: "topright" }});
     topControl.onAdd = function () {{
       const div = L.DomUtil.create("div", "control-panel");
       L.DomEvent.disableClickPropagation(div);
 
-      const optionsHtml = [
-        `<option value="ALL">ថ្ងៃទាំងអស់ (${{allPoints.length}})</option>`,
-        ...uniqueDates.map(d => {{
-          const count = allPoints.filter(p => p.date === d).length;
-          return `<option value="${{d}}">${{d}} (${{count}})</option>`;
-        }})
-      ].join("");
-
       div.innerHTML = `
         <label for="dateFilter">ត្រងតាមថ្ងៃ៖</label>
-        <select id="dateFilter">${{optionsHtml}}</select>
+        <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (${{activePoints.length}})</option></select>
         <button type="button" class="primary-btn" id="jumpLatestBtn">📍 ទីតាំងចុងក្រោយ</button>
       `;
 
-      const selectEl = div.querySelector("#dateFilter");
-      const jumpBtn = div.querySelector("#jumpLatestBtn");
-
-      selectEl.addEventListener("change", (e) => {{
-        const selectedDate = e.target.value;
-        const filtered = selectedDate === "ALL"
-          ? allPoints
-          : allPoints.filter(p => p.date === selectedDate);
-        renderMarkers(filtered);
-        if (filtered.length > 0) {{
-          const lastInDay = filtered[filtered.length - 1];
-          map.setView([lastInDay.lat, lastInDay.lon], 15);
+      div.querySelector("#dateFilter").addEventListener("change", () => {{
+        renderMarkers();
+        const visiblePoints = getVisiblePoints();
+        if (visiblePoints.length > 0) {{
+          const last = visiblePoints[visiblePoints.length - 1];
+          map.setView([last.lat, last.lon], 15);
         }}
       }});
 
-      jumpBtn.addEventListener("click", () => {{
+      div.querySelector("#jumpLatestBtn").addEventListener("click", () => {{
         jumpToLatest();
       }});
 
@@ -365,7 +543,68 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     }};
     topControl.addTo(map);
 
-    renderMarkers(allPoints);
+    const deleteControl = L.control({{ position: "topleft" }});
+    deleteControl.onAdd = function () {{
+      const div = L.DomUtil.create("div", "delete-card");
+      L.DomEvent.disableClickPropagation(div);
+
+      div.innerHTML = `
+        <div class="delete-card-header">
+          <span>🗂️ កាតលុប Pin ដោយខ្លួនឯង</span>
+          <span class="pin-badge" id="pinCountBadge">សល់ 0 Pin</span>
+        </div>
+        <select id="pinSelect"></select>
+        <div class="pin-meta" id="pinMeta">កំពុងផ្ទុកទិន្នន័យ Pin...</div>
+        <div class="card-actions">
+          <button type="button" class="btn-delete" id="deletePinBtn">🗑️ លុប Pin</button>
+          <button type="button" class="btn-secondary" id="restorePinsBtn" title="យក Pin ដែលបានលុបមកវិញ">↩️ យកមកវិញ</button>
+          <button type="button" class="btn-secondary" id="exportJsonBtn" title="ទាញយកទិន្នន័យ Pin ដែលនៅសល់">💾 JSON</button>
+        </div>
+        <div class="status-note" id="statusNote"></div>
+      `;
+
+      div.querySelector("#pinSelect").addEventListener("change", (e) => {{
+        selectedPinKey = e.target.value;
+        renderMarkers();
+        const visiblePoints = getVisiblePoints();
+        const chosen = visiblePoints.find((p) => getPinKey(p, activePoints.indexOf(p)) === selectedPinKey);
+        if (chosen) {{
+          map.setView([chosen.lat, chosen.lon], 16);
+        }}
+      }});
+
+      div.querySelector("#deletePinBtn").addEventListener("click", () => {{
+        if (!selectedPinKey) return;
+        deletedPinIds.add(selectedPinKey);
+        selectedPinKey = null;
+        refreshDateOptions();
+        renderMarkers();
+      }});
+
+      div.querySelector("#restorePinsBtn").addEventListener("click", () => {{
+        deletedPinIds.clear();
+        selectedPinKey = null;
+        refreshDateOptions();
+        renderMarkers();
+      }});
+
+      div.querySelector("#exportJsonBtn").addEventListener("click", () => {{
+        const remainingAll = activePoints.filter((p, idx) => !deletedPinIds.has(getPinKey(p, idx)));
+        const blob = new Blob([JSON.stringify(remainingAll, null, 2)], {{ type: "application/json" }});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "remaining_pins.json";
+        a.click();
+        URL.revokeObjectURL(url);
+      }});
+
+      return div;
+    }};
+    deleteControl.addTo(map);
+
+    refreshDateOptions();
+    renderMarkers();
 
     const legend = L.control({{ position: "bottomright" }});
     legend.onAdd = function () {{
