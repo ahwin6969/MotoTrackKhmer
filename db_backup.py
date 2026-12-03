@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+from zoneinfo import ZoneInfo
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
+DEFAULT_DB_PATH = Path("tada_rider_map.db")
+
+
+def get_bot_token() -> str:
+    token = os.getenv("BOT_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("មិនទាន់បានកំណត់ BOT_TOKEN ក្នុង Environment Variables ទេ។")
+    return token
+
+
+def get_backup_chat_id() -> str:
+    """យក BACKUP_CHAT_ID ជាមុន ប្រសិនបើគ្មាន នឹងប្រើ ADMIN_ID វិញ។"""
+    chat_id = (os.getenv("BACKUP_CHAT_ID") or os.getenv("ADMIN_ID") or "").strip()
+    if not chat_id:
+        raise RuntimeError("មិនទាន់បានកំណត់ BACKUP_CHAT_ID ឬ ADMIN_ID ក្នុង Environment Variables ទេ។")
+    return chat_id
+
+
+def create_safe_db_snapshot(db_path: Path = DEFAULT_DB_PATH, dest_dir: Path | None = None) -> Path:
+    """បង្កើត snapshot របស់ SQLite DB ដោយប្រើ online backup API ដើម្បីកុំឱ្យទិន្នន័យដាច់។"""
+    if not db_path.exists():
+        raise FileNotFoundError(f"រកមិនឃើញឯកសារ Database៖ {db_path}")
+
+    target_dir = dest_dir or Path(tempfile.gettempdir())
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ts_str = datetime.now(CAMBODIA_TZ).strftime("%Y%m%d_%H%M%S")
+    snapshot_path = target_dir / f"tada_rider_map_backup_{ts_str}.db"
+
+    with sqlite3.connect(db_path, timeout=15.0) as src_conn:
+        src_conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+        with sqlite3.connect(snapshot_path) as dst_conn:
+            src_conn.backup(dst_conn)
+
+    return snapshot_path
+
+
+def send_document_to_telegram(
+    file_path: Path,
+    caption: str,
+    bot_token: str | None = None,
+    chat_id: str | None = None,
+    timeout: int = 30,
+) -> dict:
+    """ផ្ញើឯកសារ backup ទៅកាន់ Telegram chat/channel តាម Bot API។"""
+    token = (bot_token or get_bot_token()).strip()
+    target_chat = (chat_id or get_backup_chat_id()).strip()
+
+    boundary = "----MotoTrackKhmerBackupBoundary"
+    url = f"https://api.telegram.org/bot{token}/sendDocument"
+
+    def field_part(name: str, value: str) -> bytes:
+        return (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n"
+        ).encode("utf-8")
+
+    file_bytes = file_path.read_bytes()
+    safe_filename = urllib.parse.quote(file_path.name)
+    file_header = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="document"; filename="{safe_filename}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode("utf-8")
+    footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    body = (
+        field_part("chat_id", target_chat)
+        + field_part("caption", caption)
+        + file_header
+        + file_bytes
+        + footer
+    )
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            import json
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Telegram API HTTP {exc.code}: {detail}") from exc
+
+
+def backup_db_to_telegram(
+    db_path: Path = DEFAULT_DB_PATH,
+    reason: str = "manual",
+    cleanup_snapshot: bool = True,
+) -> Path:
+    """បង្កើត snapshot នៃ DB ហើយផ្ញើទៅ Telegram។"""
+    now_kh = datetime.now(CAMBODIA_TZ).strftime("%Y-%m-%d %H:%M:%S (UTC+7)")
+    snapshot = create_safe_db_snapshot(db_path=db_path)
+    size_kb = snapshot.stat().st_size / 1024.0
+    caption = (
+        f"🗄️ MotoTrackKhmer DB Backup\n"
+        f"• មូលហេតុ៖ {reason}\n"
+        f"• ម៉ោងកម្ពុជា៖ {now_kh}\n"
+        f"• ទំហំ៖ {size_kb:.1f} KB"
+    )
+
+    try:
+        send_document_to_telegram(file_path=snapshot, caption=caption)
+        return snapshot
+    finally:
+        if cleanup_snapshot and snapshot.exists():
+            snapshot.unlink(missing_ok=True)
+
+
+def restore_db_from_file(backup_file: Path, target_db: Path = DEFAULT_DB_PATH) -> Path:
+    """ស្តារ file backup (.db) ត្រឡប់មកកាន់ target_db ដោយមាន backup file ចាស់ទុកជាមុន។"""
+    if not backup_file.exists():
+        raise FileNotFoundError(f"រកមិនឃើញឯកសារ backup៖ {backup_file}")
+
+    # ផ្ទៀងផ្ទាត់ថាជា SQLite database ត្រឹមត្រូវ
+    with sqlite3.connect(backup_file) as test_conn:
+        test_conn.execute("SELECT 1").fetchone()
+
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    if target_db.exists():
+        ts_str = datetime.now(CAMBODIA_TZ).strftime("%Y%m%d_%H%M%S")
+        pre_restore = target_db.with_name(f"{target_db.stem}_before_restore_{ts_str}.db")
+        shutil.copy2(target_db, pre_restore)
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".restore_", suffix=".db", dir=str(target_db.parent))
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(backup_file, tmp_path)
+        os.replace(tmp_path, target_db)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+    return target_db
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Backup or restore tada_rider_map.db via Telegram.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_backup = sub.add_parser("backup", help="Backup DB ទៅ Telegram")
+    p_backup.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    p_backup.add_argument("--reason", type=str, default="manual")
+
+    p_restore = sub.add_parser("restore", help="Restore DB ពី file backup")
+    p_restore.add_argument("backup_file", type=Path, help="ផ្លូវទៅកាន់ file .db backup")
+    p_restore.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    if args.command == "backup":
+        backup_db_to_telegram(db_path=args.db, reason=args.reason)
+        print("បាន Backup DB ទៅ Telegram ដោយជោគជ័យ។")
+    elif args.command == "restore":
+        restored = restore_db_from_file(backup_file=args.backup_file, target_db=args.db)
+        print(f"បាន Restore DB ត្រឡប់មក៖ {restored}")
