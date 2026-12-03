@@ -10,6 +10,7 @@ from pathlib import Path
 from flask import Flask, abort, send_from_directory
 from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import (
+    Application,
     ApplicationBuilder,
     CommandHandler,
     ContextTypes,
@@ -268,14 +269,20 @@ async def scheduled_backup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     global _new_pins_since_backup
     ok, _ = await trigger_db_backup(reason=f"every_{AUTO_BACKUP_INTERVAL_HOURS:g}h")
     if ok:
-        _new_pins_since_backup = 0
+        async with _backup_lock:
+            _new_pins_since_backup = 0
 
 
 async def maybe_backup_after_location() -> None:
     global _new_pins_since_backup
-    _new_pins_since_backup += 1
-    if AUTO_BACKUP_EVERY_PINS > 0 and _new_pins_since_backup >= AUTO_BACKUP_EVERY_PINS:
-        _new_pins_since_backup = 0
+    should_backup = False
+    async with _backup_lock:
+        _new_pins_since_backup += 1
+        if AUTO_BACKUP_EVERY_PINS > 0 and _new_pins_since_backup >= AUTO_BACKUP_EVERY_PINS:
+            _new_pins_since_backup = 0
+            should_backup = True
+
+    if should_backup:
         asyncio.create_task(
             trigger_db_backup(reason=f"every_{AUTO_BACKUP_EVERY_PINS}_pins")
         )
@@ -521,17 +528,24 @@ def start_web_server() -> None:
     web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 
-def main() -> None:
+async def on_post_init(application: Application) -> None:
     global _bot_loop
+    _bot_loop = asyncio.get_running_loop()
 
+
+def main() -> None:
     token = (os.environ.get("BOT_TOKEN") or "").strip()
     if not token:
         raise RuntimeError("កំណត់ $env:BOT_TOKEN ជាមុនសិន")
 
     init_db()
 
-    app = ApplicationBuilder().token(token).build()
-    _bot_loop = asyncio.get_event_loop()
+    app = (
+        ApplicationBuilder()
+        .token(token)
+        .post_init(on_post_init)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("status", status_command))
@@ -547,7 +561,10 @@ def main() -> None:
                 interval=interval_seconds,
                 first=interval_seconds,
             )
-            logger.info("Scheduled backup enabled every %.2f hours via JobQueue.", AUTO_BACKUP_INTERVAL_HOURS)
+            logger.info(
+                "Scheduled backup enabled every %.2f hours via JobQueue.",
+                AUTO_BACKUP_INTERVAL_HOURS,
+            )
         else:
             logger.warning("JobQueue is None; starting fallback background backup thread.")
             threading.Thread(
