@@ -209,13 +209,13 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       cursor: pointer;
     }}
     .control-panel button.primary-btn {{
-      background: #2563eb;
+      background: #dc2626;
       color: #ffffff;
-      border-color: #1d4ed8;
+      border-color: #b91c1c;
       font-weight: 700;
     }}
     .control-panel button.primary-btn:hover {{
-      background: #1d4ed8;
+      background: #b91c1c;
     }}
     .control-panel button:hover {{
       background: #f3f4f6;
@@ -228,7 +228,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       font-family: "Noto Sans Khmer", sans-serif;
       font-size: 13px;
       color: #111827;
-      width: 280px;
+      width: 275px;
       max-width: 88vw;
       border-left: 4px solid #dc2626;
     }}
@@ -427,6 +427,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         pinSelect.innerHTML = `<option value="">-- គ្មាន Pin សម្រាប់លុប --</option>`;
         pinMeta.textContent = "មិនមាន Pin ណាមួយកំពុងបង្ហាញលើផែនទីទេ។";
         deleteBtn.disabled = true;
+        if (statusNote) {{
+          statusNote.textContent = `បានលុបបណ្តោះអាសន្ន: ${{deletedPinIds.size}} Pin`;
+        }}
         return;
       }}
 
