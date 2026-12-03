@@ -10,6 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 DEFAULT_DB_PATH = Path("tada_rider_map.db")
+DEFAULT_OUTPUT_DIR = Path("exports")
 DEFAULT_USER_ID = 7649619488
 CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
 
@@ -78,6 +79,27 @@ def classify_time_period(timestamp_value: Any) -> dict[str, str]:
     }
 
 
+def ensure_indexes(conn: sqlite3.Connection) -> None:
+    """បង្កើត Index លើតារាង locations ប្រសិនបើមានតារាងនោះ។"""
+    table_exists = conn.execute(
+        """
+        SELECT 1
+        FROM sqlite_master
+        WHERE type = 'table' AND name = 'locations'
+        """
+    ).fetchone()
+    if not table_exists:
+        return
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_locations_user_id ON locations(user_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id)"
+    )
+    conn.commit()
+
+
 def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str, Any]]:
     """ទាញទិន្នន័យទីតាំងពី SQLite ដោយចាប់កំហុស និងត្រងកូអរដោនេដែលត្រឹមត្រូវ។"""
     if not db_path.exists():
@@ -95,6 +117,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
 
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
+        ensure_indexes(conn)
         cursor = conn.cursor()
         cursor.execute(query, params)
         rows = cursor.fetchall()
@@ -257,13 +280,20 @@ def build_map(
     user_id: int | None = DEFAULT_USER_ID,
     db_path: Path | str = DEFAULT_DB_PATH,
     output_path: Path | str | None = None,
+    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
 ) -> Path:
-    """បង្កើតឯកសារ HTML ផែនទី និងត្រឡប់ទីតាំងឯកសារដែលបានបង្កើត។"""
+    """បង្កើតឯកសារ HTML ផែនទីក្នុង folder ទិន្នផល និងត្រឡប់ទីតាំងឯកសារដែលបានបង្កើត។"""
     db_file = Path(db_path)
+    out_dir = Path(output_dir)
+
     if output_path is None:
-        out_file = Path(f"map_{user_id}.html" if user_id is not None else "map.html")
+        filename = f"map_{user_id}.html" if user_id is not None else "map.html"
+        out_file = out_dir / filename
     else:
-        out_file = Path(output_path)
+        custom_path = Path(output_path)
+        out_file = custom_path if custom_path.parent != Path(".") else out_dir / custom_path.name
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
 
     points = fetch_locations(db_file, user_id=user_id)
     html_content = render_html(points, user_id=user_id)
@@ -291,6 +321,12 @@ def parse_args() -> argparse.Namespace:
         help="ផ្លូវទៅកាន់ឯកសារ SQLite DB",
     )
     parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help="Folder រក្សាទុកឯកសារ HTML",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=None,
@@ -302,5 +338,10 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     args = parse_args()
     target_user = None if args.all_users else args.user_id
-    generated = build_map(user_id=target_user, db_path=args.db, output_path=args.out)
+    generated = build_map(
+        user_id=target_user,
+        db_path=args.db,
+        output_path=args.out,
+        output_dir=args.out_dir,
+    )
     print(f"បានបង្កើតផែនទីដោយជោគជ័យ៖ {generated}")
