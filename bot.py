@@ -18,7 +18,7 @@ from telegram.ext import (
     filters,
 )
 
-from db_backup import backup_db_to_telegram
+from db_backup import backup_db_to_telegram, restore_latest_db_from_telegram
 from export_map import build_map
 
 logging.basicConfig(
@@ -46,6 +46,12 @@ KH_TZ = timezone(timedelta(hours=7))
 
 AUTO_BACKUP_EVERY_PINS = int(os.environ.get("AUTO_BACKUP_EVERY_PINS", "25"))
 AUTO_BACKUP_INTERVAL_HOURS = float(os.environ.get("AUTO_BACKUP_INTERVAL_HOURS", "6"))
+AUTO_RESTORE_ON_START = os.environ.get("AUTO_RESTORE_ON_START", "1").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
 _backup_lock = asyncio.Lock()
 _map_lock = asyncio.Lock()
@@ -64,6 +70,38 @@ def get_db_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.execute("PRAGMA busy_timeout=15000;")
     return conn
+
+
+def db_has_data(db_path: Path) -> bool:
+    """ពិនិត្យថា Database មានទិន្នន័យ subscriptions ឬ locations រួចហើយឬនៅ។"""
+    if not db_path.exists():
+        return False
+
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('subscriptions', 'locations')"
+        )
+        tables = {row[0] for row in cur.fetchall()}
+        if not tables:
+            return False
+
+        if "subscriptions" in tables:
+            cur.execute("SELECT 1 FROM subscriptions LIMIT 1")
+            if cur.fetchone():
+                return True
+
+        if "locations" in tables:
+            cur.execute("SELECT 1 FROM locations LIMIT 1")
+            if cur.fetchone():
+                return True
+
+        return False
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -537,6 +575,13 @@ def main() -> None:
     token = (os.environ.get("BOT_TOKEN") or "").strip()
     if not token:
         raise RuntimeError("កំណត់ $env:BOT_TOKEN ជាមុនសិន")
+
+    if AUTO_RESTORE_ON_START and not db_has_data(DB_PATH):
+        restored = restore_latest_db_from_telegram(target_db=DB_PATH, bot_token=token)
+        if restored:
+            logger.info("Auto-restored DB from Telegram backup: %s", restored)
+        else:
+            logger.info("No Telegram DB backup found to auto-restore; starting fresh.")
 
     init_db()
 
