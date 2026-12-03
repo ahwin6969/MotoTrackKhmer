@@ -1,8 +1,10 @@
 import asyncio
+import logging
 import os
+import re
 import sqlite3
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from flask import Flask, abort, send_from_directory
@@ -18,7 +20,14 @@ from telegram.ext import (
 from db_backup import backup_db_to_telegram
 from export_map import build_map
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("MotoTrackKhmer")
+
 DB_PATH = Path(os.environ.get("DB_PATH", "tada_rider_map.db"))
+MAPS_DIR = Path(os.environ.get("MAPS_DIR", "maps"))
 MAP_BASE_URL = os.environ.get(
     "MAP_BASE_URL",
     "https://mototrackkhmer.onrender.com",
@@ -30,25 +39,38 @@ ADMIN_USER_ID = int(
     or "7649619488"
 )
 
-KHQR_PATH = os.environ.get("KHQR_PATH", "khqr.png")
-TRIAL_DAYS = 3
-KH_TZ_OFFSET = timedelta(hours=7)
+KHQR_PATH = Path(os.environ.get("KHQR_PATH", "khqr.png"))
+TRIAL_DAYS = int(os.environ.get("TRIAL_DAYS", "3"))
+KH_TZ = timezone(timedelta(hours=7))
 
 AUTO_BACKUP_EVERY_PINS = int(os.environ.get("AUTO_BACKUP_EVERY_PINS", "25"))
 AUTO_BACKUP_INTERVAL_HOURS = float(os.environ.get("AUTO_BACKUP_INTERVAL_HOURS", "6"))
 
 _backup_lock = asyncio.Lock()
+_map_lock = asyncio.Lock()
 _new_pins_since_backup = 0
+_bot_loop: asyncio.AbstractEventLoop | None = None
+
+MAP_FILE_PATTERN = re.compile(r"^map_\d+\.html$")
 
 
 def kh_now() -> datetime:
-    return datetime.utcnow() + KH_TZ_OFFSET
+    """ត្រឡប់ម៉ោងបច្ចុប្បន្ននៅកម្ពុជា (UTC+7) ជា naive datetime សម្រាប់រក្សាទុកក្នុង DB។"""
+    return datetime.now(timezone.utc).astimezone(KH_TZ).replace(tzinfo=None)
+
+
+def get_db_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout=15000;")
+    return conn
 
 
 def init_db() -> None:
     """បង្កើត table និង index ដើម្បីបង្កើនល្បឿន និងធានាថាមាន column user_id និង subscriptions។"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=15.0)
+    MAPS_DIR.mkdir(parents=True, exist_ok=True)
+
+    conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute("PRAGMA journal_mode=WAL;")
@@ -90,12 +112,12 @@ def init_db() -> None:
 
 
 def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, datetime]:
-    """បង្កើត Free Trial ៣ ថ្ងៃតែពេល User ចុច /start លើកដំបូង។"""
+    """បង្កើត Free Trial តែពេល User ចុច /start លើកដំបូង។"""
     paid_until = now + timedelta(days=TRIAL_DAYS)
     now_text = now.strftime("%Y-%m-%d %H:%M:%S")
     paid_until_text = paid_until.strftime("%Y-%m-%d %H:%M:%S")
 
-    conn = sqlite3.connect(DB_PATH, timeout=15.0)
+    conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
@@ -115,13 +137,16 @@ def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, datetime]:
     finally:
         conn.close()
 
+    if row is None:
+        return False, paid_until
+
     actual_paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
     return now <= actual_paid_until, actual_paid_until
 
 
 def check_user_access(user_id: int, now: datetime) -> tuple[bool, datetime | None]:
     """ពិនិត្យសុពលភាពប៉ុណ្ណោះ មិនបង្កើត Trial ពេលផ្ញើ GPS ទេ។"""
-    conn = sqlite3.connect(DB_PATH, timeout=15.0)
+    conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
@@ -141,7 +166,7 @@ def check_user_access(user_id: int, now: datetime) -> tuple[bool, datetime | Non
 
 def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> datetime:
     """បន្ថែមថ្ងៃប្រើប្រាស់ឱ្យ User បន្ទាប់ពីបង់ប្រាក់។"""
-    conn = sqlite3.connect(DB_PATH, timeout=15.0)
+    conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
@@ -193,7 +218,7 @@ def save_location_keep_history(
     user_id: int, lat: float, lon: float, timestamp_str: str
 ) -> int:
     """បន្ថែម Pin ថ្មីចូល table locations ដោយរក្សា Pin ចាស់ទាំងអស់របស់ user_id ដដែល។"""
-    conn = sqlite3.connect(DB_PATH, timeout=15.0)
+    conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
@@ -214,8 +239,18 @@ def save_location_keep_history(
         conn.close()
 
 
+def format_remaining_time(paid_until: datetime, now: datetime) -> str:
+    remaining = paid_until - now
+    total_seconds = max(0, int(remaining.total_seconds()))
+    remaining_days, remainder = divmod(total_seconds, 24 * 60 * 60)
+    remaining_hours = remainder // 3600
+    if remaining_days > 0:
+        return f"{remaining_days} ថ្ងៃ {remaining_hours} ម៉ោង"
+    return f"{remaining_hours} ម៉ោង"
+
+
 async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
-    """Backup Database ទៅ Telegram។"""
+    """Backup Database ទៅ Telegram ដោយប្រើ lock ការពារការជាន់គ្នា។"""
     if not DB_PATH.exists():
         return False, f"រកមិនឃើញឯកសារ DB៖ {DB_PATH}"
 
@@ -225,7 +260,7 @@ async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
             return True, "បាន Backup Database ទៅ Telegram ដោយជោគជ័យ។"
         except Exception as exc:
             err_msg = f"បរាជ័យក្នុងការ Backup DB៖ {exc}"
-            print(f"[DB Backup Error] {err_msg}")
+            logger.error("[DB Backup Error] %s", err_msg)
             return False, err_msg
 
 
@@ -244,6 +279,17 @@ async def maybe_backup_after_location() -> None:
         asyncio.create_task(
             trigger_db_backup(reason=f"every_{AUTO_BACKUP_EVERY_PINS}_pins")
         )
+
+
+def _background_backup_loop(interval_seconds: float) -> None:
+    """Fallback timer ប្រសិនបើ JobQueue មិនមាន។"""
+    while True:
+        threading.Event().wait(interval_seconds)
+        if _bot_loop and not _bot_loop.is_closed():
+            asyncio.run_coroutine_threadsafe(
+                scheduled_backup_job(None),  # type: ignore[arg-type]
+                _bot_loop,
+            )
 
 
 async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -265,8 +311,43 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """User ពិនិត្យស្ថានភាពគណនី និងថ្ងៃសល់៖ /status"""
+    if not update.message or not update.effective_user:
+        return
+
+    user_id = update.effective_user.id
+    now = kh_now()
+    allowed, paid_until = check_user_access(user_id, now)
+
+    if paid_until is None:
+        await update.message.reply_text(
+            f"🆔 Account ID: {user_id}\n"
+            f"អ្នកមិនទាន់បានចាប់ផ្ដើមគណនីទេ។ សូមចុច /start ជាមុនសិន។",
+            protect_content=True,
+        )
+        return
+
+    if allowed:
+        rem_text = format_remaining_time(paid_until, now)
+        await update.message.reply_text(
+            f"🆔 Account ID: {user_id}\n"
+            f"✅ ស្ថានភាព៖ កំពុងដំណើរការ\n"
+            f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
+            f"📅 នៅសល់៖ {rem_text}",
+            protect_content=True,
+        )
+    else:
+        await update.message.reply_text(
+            f"🆔 Account ID: {user_id}\n"
+            f"⏳ ស្ថានភាព៖ ផុតកំណត់នៅ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
+            f"សូមទាក់ទង Admin ដើម្បីបន្តប្រើប្រាស់។",
+            protect_content=True,
+        )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ចាប់ផ្ដើម Free Trial ៣ ថ្ងៃនៅពេល User ចុច /start លើកដំបូង។"""
+    """ចាប់ផ្ដើម Free Trial នៅពេល User ចុច /start លើកដំបូង។"""
     if not update.message or not update.effective_user:
         return
 
@@ -280,16 +361,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
     if allowed:
-        remaining = paid_until - now
-        total_seconds = max(0, int(remaining.total_seconds()))
-        remaining_days, remainder = divmod(total_seconds, 24 * 60 * 60)
-        remaining_hours = remainder // 3600
-
-        if remaining_days > 0:
-            remaining_text = f"{remaining_days} ថ្ងៃ {remaining_hours} ម៉ោង"
-        else:
-            remaining_text = f"{remaining_hours} ម៉ោង"
-
+        remaining_text = format_remaining_time(paid_until, now)
         message = (
             f"សួស្តី! 👋 សូមស្វាគមន៍មកកាន់ MotoTrackKhmer!\n\n"
             f"🆔 Account ID: {user_id}\n"
@@ -384,8 +456,8 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         await update.message.reply_text(message, protect_content=True)
 
-        if os.path.exists(KHQR_PATH):
-            with open(KHQR_PATH, "rb") as qr_file:
+        if KHQR_PATH.exists():
+            with KHQR_PATH.open("rb") as qr_file:
                 await update.message.reply_photo(
                     photo=qr_file,
                     caption=f"KHQR ទូទាត់ប្រាក់ | Account ID: {user_id}",
@@ -397,14 +469,20 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await maybe_backup_after_location()
 
     map_status_note = ""
-    try:
-        build_map(user_id=user_id, db_path=DB_PATH, output_dir=Path("."))
-    except Exception as e:
-        print(f"Error building map for user {user_id}: {e}")
-        map_status_note = (
-            "\n⚠️ មានបញ្ហាតិចតួចពេលបង្កើត file ផែនទី "
-            "តែ Pin ទាំងអស់ត្រូវបានរក្សាទុកក្នុង Database រួចហើយ។"
-        )
+    async with _map_lock:
+        try:
+            await asyncio.to_thread(
+                build_map,
+                user_id=user_id,
+                db_path=DB_PATH,
+                output_dir=MAPS_DIR,
+            )
+        except Exception as exc:
+            logger.exception("Error building map for user %s: %s", user_id, exc)
+            map_status_note = (
+                "\n⚠️ មានបញ្ហាតិចតួចពេលបង្កើត file ផែនទី "
+                "តែ Pin ទាំងអស់ត្រូវបានរក្សាទុកក្នុង Database រួចហើយ។"
+            )
 
     user_map_url = f"{MAP_BASE_URL}/map_{user_id}.html?lat={lat}&lon={lon}"
 
@@ -429,18 +507,23 @@ def health_check():
 
 
 @web_app.get("/<path:filename>")
-def serve_map_file(filename):
-    if not filename.endswith(".html") or "/" in filename or "\\" in filename:
+def serve_map_file(filename: str):
+    if not MAP_FILE_PATTERN.match(filename):
         abort(404)
-    return send_from_directory(".", filename)
+    file_path = MAPS_DIR / filename
+    if not file_path.is_file():
+        abort(404)
+    return send_from_directory(MAPS_DIR.resolve(), filename)
 
 
-def start_web_server():
+def start_web_server() -> None:
     port = int(os.environ.get("PORT", 10000))
     web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 
 def main() -> None:
+    global _bot_loop
+
     token = (os.environ.get("BOT_TOKEN") or "").strip()
     if not token:
         raise RuntimeError("កំណត់ $env:BOT_TOKEN ជាមុនសិន")
@@ -448,21 +531,33 @@ def main() -> None:
     init_db()
 
     app = ApplicationBuilder().token(token).build()
+    _bot_loop = asyncio.get_event_loop()
+
     app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("approve", approve_command))
     app.add_handler(CommandHandler("backup", backup_command))
     app.add_handler(MessageHandler(filters.LOCATION, handle_location))
 
-    if app.job_queue and AUTO_BACKUP_INTERVAL_HOURS > 0:
+    if AUTO_BACKUP_INTERVAL_HOURS > 0:
         interval_seconds = AUTO_BACKUP_INTERVAL_HOURS * 3600
-        app.job_queue.run_repeating(
-            scheduled_backup_job,
-            interval=interval_seconds,
-            first=interval_seconds,
-        )
+        if app.job_queue:
+            app.job_queue.run_repeating(
+                scheduled_backup_job,
+                interval=interval_seconds,
+                first=interval_seconds,
+            )
+            logger.info("Scheduled backup enabled every %.2f hours via JobQueue.", AUTO_BACKUP_INTERVAL_HOURS)
+        else:
+            logger.warning("JobQueue is None; starting fallback background backup thread.")
+            threading.Thread(
+                target=_background_backup_loop,
+                args=(interval_seconds,),
+                daemon=True,
+            ).start()
 
     threading.Thread(target=start_web_server, daemon=True).start()
-    print("Bot is running...")
+    logger.info("Bot is running...")
     app.run_polling()
 
 
