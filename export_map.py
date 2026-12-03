@@ -157,7 +157,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
 
 
 def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
-    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដោយចងក្រងមុខងារកំណត់ និងលុប Pin ឱ្យមានរបៀប។"""
+    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដែលបង្ហាញតែផែនទី និងប៊ូតុងកំណត់នៅខាងលើ។"""
     title_target = f"User {user_id}" if user_id is not None else "All Riders"
     safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
     points_json = json.dumps(points, ensure_ascii=False)
@@ -180,54 +180,20 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       margin: 0;
       padding: 0;
     }}
-    .top-bar {{
-      background: rgba(255, 255, 255, 0.96);
-      padding: 8px 10px;
+    .setting-btn {{
+      background: rgba(30, 41, 59, 0.96);
+      color: #ffffff;
+      border: 1px solid #0f172a;
       border-radius: 8px;
-      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+      padding: 7px 12px;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12.5px;
-      color: #1f2937;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-      max-width: 92vw;
-    }}
-    .top-bar label {{
+      font-size: 13px;
       font-weight: 700;
-    }}
-    .top-bar select,
-    .top-bar button {{
-      font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12.5px;
-      padding: 5px 9px;
-      border-radius: 6px;
-      border: 1px solid #cbd5e1;
-      background: #ffffff;
-      color: #111827;
       cursor: pointer;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
     }}
-    .top-bar button.primary-btn {{
-      background: #dc2626;
-      color: #ffffff;
-      border-color: #b91c1c;
-      font-weight: 700;
-    }}
-    .top-bar button.primary-btn:hover {{
-      background: #b91c1c;
-    }}
-    .top-bar button.setting-btn {{
-      background: #1e293b;
-      color: #ffffff;
-      border-color: #0f172a;
-      font-weight: 700;
-    }}
-    .top-bar button.setting-btn:hover {{
+    .setting-btn:hover {{
       background: #0f172a;
-    }}
-    .top-bar button:hover {{
-      background: #f3f4f6;
     }}
     .settings-drawer {{
       display: none;
@@ -263,6 +229,15 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       font-size: 11.5px;
       font-weight: 700;
     }}
+    .drawer-row {{
+      margin-bottom: 8px;
+    }}
+    .drawer-row label {{
+      display: block;
+      font-weight: 700;
+      margin-bottom: 4px;
+      font-size: 12px;
+    }}
     .settings-drawer select {{
       width: 100%;
       font-family: "Noto Sans Khmer", sans-serif;
@@ -270,7 +245,6 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       padding: 6px 8px;
       border-radius: 6px;
       border: 1px solid #cbd5e1;
-      margin-bottom: 8px;
       background: #fff;
     }}
     .pin-meta {{
@@ -526,32 +500,26 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       updateSettingsDrawer(visiblePoints);
     }}
 
-    function jumpToLatest() {{
-      const visiblePoints = getVisiblePoints();
-      if (visiblePoints.length > 0) {{
-        const latest = visiblePoints[visiblePoints.length - 1];
-        map.setView([latest.lat, latest.lon], 16);
-      }}
-    }}
-
     const topControl = L.control({{ position: "topright" }});
     topControl.onAdd = function () {{
       const wrapper = L.DomUtil.create("div", "");
       L.DomEvent.disableClickPropagation(wrapper);
 
       wrapper.innerHTML = `
-        <div class="top-bar">
-          <label for="dateFilter">ត្រងតាមថ្ងៃ៖</label>
-          <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (${{activePoints.length}})</option></select>
-          <button type="button" class="primary-btn" id="jumpLatestBtn">📍 ទីតាំងចុងក្រោយ</button>
-          <button type="button" class="setting-btn" id="toggleSettingBtn">⚙️ កំណត់</button>
-        </div>
+        <button type="button" class="setting-btn" id="toggleSettingBtn">⚙️ កំណត់</button>
         <div class="settings-drawer" id="settingsDrawer">
           <div class="drawer-header">
             <span>⚙️ កំណត់ & លុប Pin</span>
             <span class="pin-badge" id="pinCountBadge">សល់ 0 Pin</span>
           </div>
-          <select id="pinSelect"></select>
+          <div class="drawer-row">
+            <label for="dateFilter">ត្រងតាមថ្ងៃ</label>
+            <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (${{activePoints.length}})</option></select>
+          </div>
+          <div class="drawer-row">
+            <label for="pinSelect">ជ្រើស Pin</label>
+            <select id="pinSelect"></select>
+          </div>
           <div class="pin-meta" id="pinMeta">កំពុងផ្ទុកទិន្នន័យ Pin...</div>
           <div class="card-actions">
             <button type="button" class="btn-delete" id="deletePinBtn">🗑️ លុប Pin</button>
@@ -562,6 +530,11 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         </div>
       `;
 
+      wrapper.querySelector("#toggleSettingBtn").addEventListener("click", () => {{
+        const drawer = wrapper.querySelector("#settingsDrawer");
+        drawer.classList.toggle("open");
+      }});
+
       wrapper.querySelector("#dateFilter").addEventListener("change", () => {{
         renderMarkers();
         const visiblePoints = getVisiblePoints();
@@ -569,15 +542,6 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
           const last = visiblePoints[visiblePoints.length - 1];
           map.setView([last.lat, last.lon], 15);
         }}
-      }});
-
-      wrapper.querySelector("#jumpLatestBtn").addEventListener("click", () => {{
-        jumpToLatest();
-      }});
-
-      wrapper.querySelector("#toggleSettingBtn").addEventListener("click", () => {{
-        const drawer = wrapper.querySelector("#settingsDrawer");
-        drawer.classList.toggle("open");
       }});
 
       wrapper.querySelector("#pinSelect").addEventListener("change", (e) => {{
