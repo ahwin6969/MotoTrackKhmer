@@ -4,8 +4,10 @@ import argparse
 from datetime import datetime
 import html
 import json
+import os
 from pathlib import Path
 import sqlite3
+import tempfile
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -83,7 +85,7 @@ def classify_time_period(timestamp_value: Any) -> dict[str, str]:
 
 
 def ensure_indexes(conn: sqlite3.Connection) -> None:
-    """បង្កើត Index លើតារាង locations ប្រសិនបើមានតារាងនោះ ដើម្បីបង្កើនល្បឿន query។"""
+    """បង្កើត Index លើតារាង locations និងកំណត់ WAL mode ដើម្បីស្ថិតស្ថេរ និងលឿន។"""
     table_exists = conn.execute(
         """
         SELECT 1
@@ -94,6 +96,8 @@ def ensure_indexes(conn: sqlite3.Connection) -> None:
     if not table_exists:
         return
 
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_locations_user_id ON locations(user_id)"
     )
@@ -118,7 +122,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
         params.append(user_id)
     query += " ORDER BY id ASC"
 
-    with sqlite3.connect(db_path) as conn:
+    with sqlite3.connect(db_path, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         ensure_indexes(conn)
         cursor = conn.cursor()
@@ -135,9 +139,12 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
 
         if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
             continue
+        if lat == 0.0 and lon == 0.0:
+            continue
 
         dt = parse_cambodia_datetime(row["timestamp"])
         date_str = dt.strftime("%Y-%m-%d") if dt is not None else ""
+        formatted_ts = dt.strftime("%Y-%m-%d %H:%M:%S") if dt is not None else str(row["timestamp"] or "")
         period = classify_time_period(row["timestamp"])
         valid_points.append(
             {
@@ -145,7 +152,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
                 "user_id": row["user_id"],
                 "lat": lat,
                 "lon": lon,
-                "timestamp": str(row["timestamp"] or ""),
+                "timestamp": formatted_ts,
                 "date": date_str,
                 "label": period["label"],
                 "hex": period["hex"],
@@ -156,11 +163,16 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
     return valid_points
 
 
+def _safe_json_for_script(data: Any) -> str:
+    """ការពារការបិទ tag </script> ដោយចៃដន្យក្នុង JSON។"""
+    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+
+
 def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
     """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដែលបង្ហាញតែផែនទី និងប៊ូតុងកំណត់នៅខាងលើ។"""
     title_target = f"User {user_id}" if user_id is not None else "All Riders"
     safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
-    points_json = json.dumps(points, ensure_ascii=False)
+    points_json = _safe_json_for_script(points)
 
     return f"""<!DOCTYPE html>
 <html lang="km">
@@ -366,6 +378,15 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
     const markersLayer = L.layerGroup().addTo(map);
 
+    function escapeHtml(value) {{
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }}
+
     function getPinKey(p, fallbackIdx) {{
       return p.id !== null && p.id !== undefined ? `id_${{p.id}}` : `idx_${{fallbackIdx}}_${{p.lat}}_${{p.lon}}`;
     }}
@@ -391,7 +412,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         `<option value="ALL">ថ្ងៃទាំងអស់ (${{remainingAll.length}})</option>`,
         ...uniqueDates.map(d => {{
           const count = remainingAll.filter(p => p.date === d).length;
-          return `<option value="${{d}}">${{d}} (${{count}})</option>`;
+          return `<option value="${{escapeHtml(d)}}">${{escapeHtml(d)}} (${{count}})</option>`;
         }})
       ].join("");
 
@@ -439,7 +460,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         .map(item => {{
           const idLabel = item.point.id ?? `#${{item.originalIndex + 1}}`;
           const tsLabel = item.point.timestamp || "គ្មានម៉ោង";
-          return `<option value="${{item.key}}">Pin ID: ${{idLabel}} | ${{tsLabel}}</option>`;
+          return `<option value="${{escapeHtml(item.key)}}">Pin ID: ${{escapeHtml(idLabel)}} | ${{escapeHtml(tsLabel)}}</option>`;
         }})
         .join("");
 
@@ -449,8 +470,8 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       const currentItem = keyed.find(item => item.key === selectedPinKey) || keyed[keyed.length - 1];
       const pt = currentItem.point;
       pinMeta.innerHTML = `
-        <strong>ID:</strong> ${{pt.id ?? "N/A"}} | <strong>User:</strong> ${{pt.user_id ?? "N/A"}}<br/>
-        <strong>ម៉ោង:</strong> ${{pt.timestamp || "N/A"}}<br/>
+        <strong>ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}} | <strong>User:</strong> ${{escapeHtml(pt.user_id ?? "N/A")}}<br/>
+        <strong>ម៉ោង:</strong> ${{escapeHtml(pt.timestamp || "N/A")}}<br/>
         <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}
       `;
 
@@ -477,13 +498,11 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
           fillOpacity: 0.92
         }});
 
-        const safeTs = p.timestamp ? p.timestamp.replace(/</g, "&lt;") : "N/A";
-        const safeLabel = p.label.replace(/</g, "&lt;");
         marker.bindPopup(
           `<div>
-            <strong>${{p.emoji}} ${{safeLabel}}</strong><br/>
-            ID Pin៖ ${{p.id ?? "N/A"}}<br/>
-            ម៉ោង៖ ${{safeTs}}<br/>
+            <strong>${{escapeHtml(p.emoji)}} ${{escapeHtml(p.label)}}</strong><br/>
+            ID Pin៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>
+            ម៉ោង៖ ${{escapeHtml(p.timestamp || "N/A")}}<br/>
             ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}<br/>
             ចំណុចទី៖ #${{idx + 1}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
           </div>`
@@ -612,7 +631,7 @@ def build_map(
     output_path: Path | str | None = None,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
 ) -> Path:
-    """បង្កើតឯកសារ HTML ផែនទី និងត្រឡប់ទីតាំងឯកសារដែលបានបង្កើត។"""
+    """បង្កើតឯកសារ HTML ផែនទីដោយប្រើ Atomic Write ដើម្បីកុំឱ្យឯកសារខូចពេលកំពុងសរសេរ។"""
     db_file = Path(db_path)
     out_dir = Path(output_dir)
 
@@ -627,7 +646,17 @@ def build_map(
 
     points = fetch_locations(db_file, user_id=user_id)
     html_content = render_html(points, user_id=user_id)
-    out_file.write_text(html_content, encoding="utf-8")
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".tmp_map_", suffix=".html", dir=str(out_file.parent))
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(html_content)
+        os.replace(tmp_name, out_file)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
+
     return out_file
 
 
