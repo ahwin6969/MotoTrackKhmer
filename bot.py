@@ -96,12 +96,12 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     user_map_url = f"{MAP_BASE_URL}/map_{user_id}.html?lat={lat}&lon={lon}"
 
     await update.message.reply_text(
-        f"✅ ទទួលបានទីតាំងរួចរាល់!\n"
+        f"ទទួលបានទីតាំងរួចរាល់!\n"
         f"• Account ID: {user_id}\n"
         f"• ម៉ោង: {now_str}\n"
         f"• កូអរដោនេ: {lat:.6f}, {lon:.6f}\n\n"
-        f"🗺️ ផែនទីផ្ទាល់ខ្លួនរបស់អ្នក:\n{user_map_url}"
-        f"{map_status_note}"
+        f"លីងផែនទីផ្ទាល់ខ្លួន៖\n{user_map_url}\n"
+        f"{map_status_note}",
         protect_content=True,
     )
 web_app = Flask(__name__)
