@@ -18,7 +18,11 @@ from telegram.ext import (
     filters,
 )
 
-from db_backup import backup_db_to_telegram, restore_latest_db_from_telegram
+from db_backup import (
+    backup_db_to_telegram,
+    restore_db_from_file,
+    restore_latest_db_from_telegram,
+)
 from export_map import build_map
 
 logging.basicConfig(
@@ -28,6 +32,7 @@ logging.basicConfig(
 logger = logging.getLogger("MotoTrackKhmer")
 
 DB_PATH = Path(os.environ.get("DB_PATH", "tada_rider_map.db"))
+SEED_DB_PATH = Path(os.environ.get("SEED_DB_PATH", "seed_backup.db"))
 MAPS_DIR = Path(os.environ.get("MAPS_DIR", "maps"))
 MAP_BASE_URL = os.environ.get(
     "MAP_BASE_URL",
@@ -102,6 +107,26 @@ def db_has_data(db_path: Path) -> bool:
         return False
     finally:
         conn.close()
+
+
+def auto_restore_db_if_empty(target_db: Path, seed_db: Path, token: str) -> None:
+    """ស្តារ DB ពី file seed/backup ក្នុង repo ជាមុន បើគ្មានទើបសាកពី Telegram។"""
+    if not AUTO_RESTORE_ON_START or db_has_data(target_db):
+        return
+
+    if seed_db.exists():
+        try:
+            restored = restore_db_from_file(backup_file=seed_db, target_db=target_db)
+            logger.info("Auto-restored DB from seed file '%s' -> '%s'", seed_db, restored)
+            return
+        except Exception as exc:
+            logger.warning("Failed to restore from seed file '%s': %s", seed_db, exc)
+
+    restored_tg = restore_latest_db_from_telegram(target_db=target_db, bot_token=token)
+    if restored_tg:
+        logger.info("Auto-restored DB from Telegram backup: %s", restored_tg)
+    else:
+        logger.info("No seed file or Telegram DB backup found; starting with fresh DB.")
 
 
 def init_db() -> None:
@@ -626,13 +651,7 @@ def main() -> None:
     if not token:
         raise RuntimeError("កំណត់ $env:BOT_TOKEN ជាមុនសិន")
 
-    if AUTO_RESTORE_ON_START and not db_has_data(DB_PATH):
-        restored = restore_latest_db_from_telegram(target_db=DB_PATH, bot_token=token)
-        if restored:
-            logger.info("Auto-restored DB from Telegram backup: %s", restored)
-        else:
-            logger.info("No Telegram DB backup found to auto-restore; starting fresh.")
-
+    auto_restore_db_if_empty(target_db=DB_PATH, seed_db=SEED_DB_PATH, token=token)
     init_db()
 
     app = (
