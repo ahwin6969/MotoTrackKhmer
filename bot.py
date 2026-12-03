@@ -150,8 +150,10 @@ def init_db() -> None:
         conn.close()
 
 
-def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, datetime]:
-    """បង្កើត Free Trial តែពេល User ចុច /start លើកដំបូង។"""
+def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, bool, datetime]:
+    """បង្កើត Free Trial តែពេល User ចុច /start លើកដំបូង។
+    ត្រឡប់ (is_new_user, is_active, paid_until)។
+    """
     paid_until = now + timedelta(days=TRIAL_DAYS)
     now_text = now.strftime("%Y-%m-%d %H:%M:%S")
     paid_until_text = paid_until.strftime("%Y-%m-%d %H:%M:%S")
@@ -166,6 +168,7 @@ def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, datetime]:
             """,
             (user_id, now_text, paid_until_text),
         )
+        is_new_user = cursor.rowcount > 0
         conn.commit()
 
         cursor.execute(
@@ -177,10 +180,39 @@ def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, datetime]:
         conn.close()
 
     if row is None:
-        return False, paid_until
+        return is_new_user, False, paid_until
 
     actual_paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-    return now <= actual_paid_until, actual_paid_until
+    return is_new_user, now <= actual_paid_until, actual_paid_until
+
+
+def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
+    """ទាញចំនួន Pin សរុប និងកូអរដោនេចុងក្រោយរបស់ user_id។"""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (user_id,),
+        )
+        total_pins = int(cursor.fetchone()[0])
+
+        cursor.execute(
+            """
+            SELECT latitude, longitude
+            FROM locations
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (user_id,),
+        )
+        last_row = cursor.fetchone()
+        last_lat = float(last_row[0]) if last_row else None
+        last_lon = float(last_row[1]) if last_row else None
+        return total_pins, last_lat, last_lon
+    finally:
+        conn.close()
 
 
 def check_user_access(user_id: int, now: datetime) -> tuple[bool, datetime | None]:
@@ -364,6 +396,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = update.effective_user.id
     now = kh_now()
     allowed, paid_until = check_user_access(user_id, now)
+    total_pins, _, _ = get_user_location_stats(user_id)
 
     if paid_until is None:
         await update.message.reply_text(
@@ -377,51 +410,68 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         rem_text = format_remaining_time(paid_until, now)
         await update.message.reply_text(
             f"🆔 Account ID: {user_id}\n"
-            f"✅ ស្ថានភាព៖ កំពុងដំណើរការ\n"
+            f"🟢 ស្ថានភាព៖ កំពុងដំណើរការ\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-            f"📅 នៅសល់៖ {rem_text}",
+            f"📅 នៅសល់៖ {rem_text}\n"
+            f"📍 Pin សរុប៖ {total_pins} Pin",
             protect_content=True,
         )
     else:
         await update.message.reply_text(
             f"🆔 Account ID: {user_id}\n"
-            f"⏳ ស្ថានភាព៖ ផុតកំណត់នៅ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
+            f"🔴 ស្ថានភាព៖ ផុតកំណត់នៅ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
+            f"📍 Pin សរុប៖ {total_pins} Pin\n"
             f"សូមទាក់ទង Admin ដើម្បីបន្តប្រើប្រាស់។",
             protect_content=True,
         )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ចាប់ផ្ដើម Free Trial នៅពេល User ចុច /start លើកដំបូង។"""
+    """ចាប់ផ្ដើម Free Trial តែពេល User ថ្មីចុច /start លើកដំបូង ហើយរក្សាទិន្នន័យចាស់ដដែល។"""
     if not update.message or not update.effective_user:
         return
 
     user_id = update.effective_user.id
     now = kh_now()
-    allowed, paid_until = start_trial_if_new(user_id, now)
+    is_new_user, allowed, paid_until = start_trial_if_new(user_id, now)
+    total_pins, last_lat, last_lon = get_user_location_stats(user_id)
 
     keyboard = ReplyKeyboardMarkup(
         [[KeyboardButton("📍 ផ្ញើទីតាំងបច្ចុប្បន្ន", request_location=True)]],
         resize_keyboard=True,
     )
 
+    map_line = ""
+    if total_pins > 0 and last_lat is not None and last_lon is not None:
+        map_url = f"{MAP_BASE_URL}/map_{user_id}.html?lat={last_lat}&lon={last_lon}"
+        map_line = f"\n🗺️ ផែនទីចុងក្រោយ៖ {map_url}"
+
+    if is_new_user:
+        header = "សួស្តី! 👋 សូមស្វាគមន៍មកកាន់ MotoTrackKhmer!"
+        status_line = "🟢 គណនីថ្មី (Free Trial) កំពុងដំណើរការ។"
+    else:
+        header = "សួស្តីត្រឡប់មកវិញ! 👋 ទិន្នន័យរបស់អ្នកត្រូវបានរក្សាទុកដដែល។"
+        status_line = "🟢 គណនីកំពុងដំណើរការ។" if allowed else "🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។"
+
     if allowed:
         remaining_text = format_remaining_time(paid_until, now)
         message = (
-            f"សួស្តី! 👋 សូមស្វាគមន៍មកកាន់ MotoTrackKhmer!\n\n"
+            f"{header}\n\n"
             f"🆔 Account ID: {user_id}\n"
-            f"🎉 គណនីរបស់អ្នកកំពុងដំណើរការ។\n"
+            f"{status_line}\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-            f"📅 នៅសល់៖ {remaining_text}\n\n"
+            f"📅 នៅសល់៖ {remaining_text}\n"
+            f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
             f"សូមចុចប៊ូតុងខាងក្រោម ដើម្បីផ្ញើទីតាំង GPS "
             f"និងទទួលបាន Link ផែនទីផ្ទាល់ខ្លួនរបស់អ្នក។"
         )
     else:
         message = (
-            f"សួស្តី! 👋 សូមស្វាគមន៍មកកាន់ MotoTrackKhmer!\n\n"
+            f"{header}\n\n"
             f"🆔 Account ID: {user_id}\n"
-            f"⏳ សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។\n"
-            f"📅 ផុតកំណត់នៅ៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n\n"
+            f"{status_line}\n"
+            f"📅 ផុតកំណត់នៅ៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
+            f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
             f"សូមទាក់ទង Admin ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
         )
 
