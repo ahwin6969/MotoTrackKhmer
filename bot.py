@@ -45,6 +45,13 @@ ADMIN_USER_ID = int(
     or "7649619488"
 )
 
+raw_admin_username = (
+    os.environ.get("ADMIN_USERNAME") or "@mototrackkhmeradmin"
+).strip()
+ADMIN_USERNAME = (
+    raw_admin_username if raw_admin_username.startswith("@") else f"@{raw_admin_username}"
+)
+
 KHQR_PATH = Path(os.environ.get("KHQR_PATH", "khqr.png"))
 KH_TZ = timezone(timedelta(hours=7))
 
@@ -563,7 +570,8 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin\n"
             f"⏳ សុពលភាព៖ {until_text}\n"
             f"📍 Pin សរុប៖ {total_pins} Pin\n"
-            f"សូមផ្ញើ Account ID ({user_id}) ទៅ Admin ដើម្បីបើកប្រើប្រាស់។",
+            f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
+            f"ដើម្បីបើកប្រើប្រាស់។",
             protect_content=True,
         )
         return
@@ -575,7 +583,8 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🟢 ស្ថានភាព៖ កំពុងដំណើរការ\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {rem_text}\n"
-            f"📍 Pin សរុប៖ {total_pins} Pin",
+            f"📍 Pin សរុប៖ {total_pins} Pin\n"
+            f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}",
             protect_content=True,
         )
     else:
@@ -583,7 +592,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🆔 Account ID: {user_id}\n"
             f"🔴 ស្ថានភាព៖ ផុតកំណត់នៅ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📍 Pin សរុប៖ {total_pins} Pin\n"
-            f"សូមទាក់ទង Admin ដើម្បីបន្តប្រើប្រាស់។",
+            f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់។",
             protect_content=True,
         )
 
@@ -622,7 +631,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"🟢 ស្ថានភាព៖ បាន Approve និងកំពុងដំណើរការ។\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {remaining_text}\n"
-            f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
+            f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n"
+            f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}\n\n"
             f"សូមចុចប៊ូតុងខាងក្រោម ដើម្បីផ្ញើទីតាំង GPS។"
         )
     elif not is_active:
@@ -631,7 +641,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"🆔 Account ID: {user_id}\n"
             f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin។\n"
             f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
-            f"សូមផ្ញើ Account ID ({user_id}) ទៅ Admin ដើម្បីបើកសិទ្ធិប្រើប្រាស់។"
+            f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
+            f"ដើម្បីបើកសិទ្ធិប្រើប្រាស់។"
         )
     else:
         message = (
@@ -640,7 +651,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។\n"
             f"📅 ផុតកំណត់នៅ៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
-            f"សូមទាក់ទង Admin ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
+            f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
         )
 
     await update.message.reply_text(
@@ -705,8 +716,8 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if is_pending_or_disabled:
             message = (
                 f"🟡 គណនីរបស់អ្នក (Account ID: {user_id}) មិនទាន់បាន Approve ពី Admin ទេ។\n\n"
-                f"សូមផ្ញើ Account ID ({user_id}) និងវិក្កយបត្រ (បើមាន) ទៅ Admin "
-                f"ដើម្បីបើកប្រើប្រាស់សេវា MotoTrackKhmer៖\n"
+                f"សូមផ្ញើ Account ID ({user_id}) និងវិក្កយបត្រ (បើមាន) ទៅកាន់ Admin "
+                f"{ADMIN_USERNAME} ដើម្បីបើកប្រើប្រាស់សេវា MotoTrackKhmer៖\n"
                 f"• ម៉ូតូ៖ $1.99\n"
                 f"• កង់បី៖ $2.99\n"
                 f"• ឡាន៖ $4.99"
@@ -720,7 +731,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 f"• កង់បី៖ $2.99\n"
                 f"• ឡាន៖ $4.99\n\n"
                 f"បន្ទាប់ពីបង់រួច សូមផ្ញើវិក្កយបត្រ "
-                f"និង Account ID ({user_id}) មក Admin។"
+                f"និង Account ID ({user_id}) មកកាន់ Admin {ADMIN_USERNAME}។"
             )
 
         await update.message.reply_text(message, protect_content=True)
@@ -729,7 +740,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             with KHQR_PATH.open("rb") as qr_file:
                 await update.message.reply_photo(
                     photo=qr_file,
-                    caption=f"KHQR ទូទាត់ប្រាក់ | Account ID: {user_id}",
+                    caption=f"KHQR ទូទាត់ប្រាក់ | Account ID: {user_id} | Admin: {ADMIN_USERNAME}",
                     protect_content=True,
                 )
         return
