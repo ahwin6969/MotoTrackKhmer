@@ -103,7 +103,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"🗺️ ផែនទីផ្ទាល់ខ្លួនរបស់អ្នក:\n{user_map_url}"
         f"{map_status_note}"
         protect_content=True,
-)
+    )
 web_app = Flask(__name__)
 
 
