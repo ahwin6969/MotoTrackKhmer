@@ -157,7 +157,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
 
 
 def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
-    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដោយរក្សា Pin ចាស់ៗ និងមានកាតលុប Pin ដោយខ្លួនឯង។"""
+    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដោយចងក្រងមុខងារកំណត់ និងលុប Pin ឱ្យមានរបៀប។"""
     title_target = f"User {user_id}" if user_id is not None else "All Riders"
     safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
     points_json = json.dumps(points, ensure_ascii=False)
@@ -180,77 +180,93 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       margin: 0;
       padding: 0;
     }}
-    .control-panel {{
+    .top-bar {{
       background: rgba(255, 255, 255, 0.96);
-      padding: 10px 12px;
+      padding: 8px 10px;
       border-radius: 8px;
       box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 13px;
+      font-size: 12.5px;
       color: #1f2937;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       max-width: 92vw;
     }}
-    .control-panel label {{
+    .top-bar label {{
       font-weight: 700;
     }}
-    .control-panel select,
-    .control-panel button {{
+    .top-bar select,
+    .top-bar button {{
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 13px;
-      padding: 5px 10px;
+      font-size: 12.5px;
+      padding: 5px 9px;
       border-radius: 6px;
       border: 1px solid #cbd5e1;
       background: #ffffff;
       color: #111827;
       cursor: pointer;
     }}
-    .control-panel button.primary-btn {{
+    .top-bar button.primary-btn {{
       background: #dc2626;
       color: #ffffff;
       border-color: #b91c1c;
       font-weight: 700;
     }}
-    .control-panel button.primary-btn:hover {{
+    .top-bar button.primary-btn:hover {{
       background: #b91c1c;
     }}
-    .control-panel button:hover {{
+    .top-bar button.setting-btn {{
+      background: #1e293b;
+      color: #ffffff;
+      border-color: #0f172a;
+      font-weight: 700;
+    }}
+    .top-bar button.setting-btn:hover {{
+      background: #0f172a;
+    }}
+    .top-bar button:hover {{
       background: #f3f4f6;
     }}
-    .delete-card {{
-      background: rgba(255, 255, 255, 0.97);
+    .settings-drawer {{
+      display: none;
+      background: rgba(255, 255, 255, 0.98);
       padding: 12px 14px;
       border-radius: 10px;
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 13px;
+      font-size: 12.5px;
       color: #111827;
-      width: 275px;
-      max-width: 88vw;
-      border-left: 4px solid #dc2626;
+      width: 270px;
+      max-width: 86vw;
+      border-top: 3px solid #1e293b;
+      margin-top: 6px;
     }}
-    .delete-card-header {{
+    .settings-drawer.open {{
+      display: block;
+    }}
+    .drawer-header {{
       display: flex;
       justify-content: space-between;
       align-items: center;
       font-weight: 700;
       margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #e2e8f0;
     }}
     .pin-badge {{
-      background: #fee2e2;
-      color: #991b1b;
+      background: #e0f2fe;
+      color: #075985;
       padding: 2px 8px;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 700;
     }}
-    .delete-card select {{
+    .settings-drawer select {{
       width: 100%;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12.5px;
+      font-size: 12px;
       padding: 6px 8px;
       border-radius: 6px;
       border: 1px solid #cbd5e1;
@@ -280,7 +296,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       border-radius: 6px;
       padding: 6px 10px;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 700;
       cursor: pointer;
     }}
@@ -312,17 +328,17 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     }}
     .legend {{
       background: rgba(255, 255, 255, 0.94);
-      padding: 10px 14px;
+      padding: 9px 12px;
       border-radius: 8px;
       box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 13px;
-      line-height: 1.6;
+      font-size: 12.5px;
+      line-height: 1.55;
       color: #1f2937;
     }}
     .legend-title {{
       font-weight: 700;
-      margin-bottom: 6px;
+      margin-bottom: 5px;
     }}
     .legend-item {{
       display: flex;
@@ -330,8 +346,8 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       gap: 8px;
     }}
     .swatch {{
-      width: 12px;
-      height: 12px;
+      width: 11px;
+      height: 11px;
       border-radius: 50%;
       border: 1px solid #374151;
       display: inline-block;
@@ -412,7 +428,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       }}
     }}
 
-    function updateDeleteCard(visiblePoints) {{
+    function updateSettingsDrawer(visiblePoints) {{
       const pinSelect = document.getElementById("pinSelect");
       const pinMeta = document.getElementById("pinMeta");
       const deleteBtn = document.getElementById("deletePinBtn");
@@ -428,7 +444,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         pinMeta.textContent = "មិនមាន Pin ណាមួយកំពុងបង្ហាញលើផែនទីទេ។";
         deleteBtn.disabled = true;
         if (statusNote) {{
-          statusNote.textContent = `បានលុបបណ្តោះអាសន្ន: ${{deletedPinIds.size}} Pin`;
+          statusNote.textContent = `លុបបណ្តោះអាសន្ន: ${{deletedPinIds.size}} Pin`;
         }}
         return;
       }}
@@ -465,7 +481,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       `;
 
       if (statusNote) {{
-        statusNote.textContent = `បានលុបបណ្តោះអាសន្ន: ${{deletedPinIds.size}} Pin (រក្សា Pin ចាស់ៗរបស់ user ដដែល)`;
+        statusNote.textContent = `លុបបណ្តោះអាសន្ន: ${{deletedPinIds.size}} Pin (រក្សា Pin ចាស់ៗរបស់ user ដដែល)`;
       }}
     }}
 
@@ -501,13 +517,13 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
         marker.on("click", () => {{
           selectedPinKey = pinKey;
-          updateDeleteCard(visiblePoints);
+          updateSettingsDrawer(visiblePoints);
         }});
 
         marker.addTo(markersLayer);
       }});
 
-      updateDeleteCard(visiblePoints);
+      updateSettingsDrawer(visiblePoints);
     }}
 
     function jumpToLatest() {{
@@ -520,16 +536,33 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
     const topControl = L.control({{ position: "topright" }});
     topControl.onAdd = function () {{
-      const div = L.DomUtil.create("div", "control-panel");
-      L.DomEvent.disableClickPropagation(div);
+      const wrapper = L.DomUtil.create("div", "");
+      L.DomEvent.disableClickPropagation(wrapper);
 
-      div.innerHTML = `
-        <label for="dateFilter">ត្រងតាមថ្ងៃ៖</label>
-        <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (${{activePoints.length}})</option></select>
-        <button type="button" class="primary-btn" id="jumpLatestBtn">📍 ទីតាំងចុងក្រោយ</button>
+      wrapper.innerHTML = `
+        <div class="top-bar">
+          <label for="dateFilter">ត្រងតាមថ្ងៃ៖</label>
+          <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (${{activePoints.length}})</option></select>
+          <button type="button" class="primary-btn" id="jumpLatestBtn">📍 ទីតាំងចុងក្រោយ</button>
+          <button type="button" class="setting-btn" id="toggleSettingBtn">⚙️ កំណត់</button>
+        </div>
+        <div class="settings-drawer" id="settingsDrawer">
+          <div class="drawer-header">
+            <span>⚙️ កំណត់ & លុប Pin</span>
+            <span class="pin-badge" id="pinCountBadge">សល់ 0 Pin</span>
+          </div>
+          <select id="pinSelect"></select>
+          <div class="pin-meta" id="pinMeta">កំពុងផ្ទុកទិន្នន័យ Pin...</div>
+          <div class="card-actions">
+            <button type="button" class="btn-delete" id="deletePinBtn">🗑️ លុប Pin</button>
+            <button type="button" class="btn-secondary" id="restorePinsBtn" title="យក Pin ដែលបានលុបមកវិញ">↩️ យកមកវិញ</button>
+            <button type="button" class="btn-secondary" id="exportJsonBtn" title="ទាញយកទិន្នន័យ Pin ដែលនៅសល់">💾 JSON</button>
+          </div>
+          <div class="status-note" id="statusNote"></div>
+        </div>
       `;
 
-      div.querySelector("#dateFilter").addEventListener("change", () => {{
+      wrapper.querySelector("#dateFilter").addEventListener("change", () => {{
         renderMarkers();
         const visiblePoints = getVisiblePoints();
         if (visiblePoints.length > 0) {{
@@ -538,35 +571,16 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         }}
       }});
 
-      div.querySelector("#jumpLatestBtn").addEventListener("click", () => {{
+      wrapper.querySelector("#jumpLatestBtn").addEventListener("click", () => {{
         jumpToLatest();
       }});
 
-      return div;
-    }};
-    topControl.addTo(map);
+      wrapper.querySelector("#toggleSettingBtn").addEventListener("click", () => {{
+        const drawer = wrapper.querySelector("#settingsDrawer");
+        drawer.classList.toggle("open");
+      }});
 
-    const deleteControl = L.control({{ position: "topleft" }});
-    deleteControl.onAdd = function () {{
-      const div = L.DomUtil.create("div", "delete-card");
-      L.DomEvent.disableClickPropagation(div);
-
-      div.innerHTML = `
-        <div class="delete-card-header">
-          <span>🗂️ កាតលុប Pin ដោយខ្លួនឯង</span>
-          <span class="pin-badge" id="pinCountBadge">សល់ 0 Pin</span>
-        </div>
-        <select id="pinSelect"></select>
-        <div class="pin-meta" id="pinMeta">កំពុងផ្ទុកទិន្នន័យ Pin...</div>
-        <div class="card-actions">
-          <button type="button" class="btn-delete" id="deletePinBtn">🗑️ លុប Pin</button>
-          <button type="button" class="btn-secondary" id="restorePinsBtn" title="យក Pin ដែលបានលុបមកវិញ">↩️ យកមកវិញ</button>
-          <button type="button" class="btn-secondary" id="exportJsonBtn" title="ទាញយកទិន្នន័យ Pin ដែលនៅសល់">💾 JSON</button>
-        </div>
-        <div class="status-note" id="statusNote"></div>
-      `;
-
-      div.querySelector("#pinSelect").addEventListener("change", (e) => {{
+      wrapper.querySelector("#pinSelect").addEventListener("change", (e) => {{
         selectedPinKey = e.target.value;
         renderMarkers();
         const visiblePoints = getVisiblePoints();
@@ -576,7 +590,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         }}
       }});
 
-      div.querySelector("#deletePinBtn").addEventListener("click", () => {{
+      wrapper.querySelector("#deletePinBtn").addEventListener("click", () => {{
         if (!selectedPinKey) return;
         deletedPinIds.add(selectedPinKey);
         selectedPinKey = null;
@@ -584,14 +598,14 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         renderMarkers();
       }});
 
-      div.querySelector("#restorePinsBtn").addEventListener("click", () => {{
+      wrapper.querySelector("#restorePinsBtn").addEventListener("click", () => {{
         deletedPinIds.clear();
         selectedPinKey = null;
         refreshDateOptions();
         renderMarkers();
       }});
 
-      div.querySelector("#exportJsonBtn").addEventListener("click", () => {{
+      wrapper.querySelector("#exportJsonBtn").addEventListener("click", () => {{
         const remainingAll = activePoints.filter((p, idx) => !deletedPinIds.has(getPinKey(p, idx)));
         const blob = new Blob([JSON.stringify(remainingAll, null, 2)], {{ type: "application/json" }});
         const url = URL.createObjectURL(blob);
@@ -602,9 +616,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         URL.revokeObjectURL(url);
       }});
 
-      return div;
+      return wrapper;
     }};
-    deleteControl.addTo(map);
+    topControl.addTo(map);
 
     refreshDateOptions();
     renderMarkers();
