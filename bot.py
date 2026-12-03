@@ -130,7 +130,7 @@ def auto_restore_db_if_empty(target_db: Path, seed_db: Path, token: str) -> None
 
 
 def init_db() -> None:
-    """បង្កើត table និង index ដើម្បីបង្កើនល្បឿន និងធានាថាមាន column user_id និង subscriptions។"""
+    """បង្កើត table, column និង index ដើម្បីធានាថា DB មានទម្រង់ពេញលេញ។"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     MAPS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -157,15 +157,23 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS subscriptions (
                 user_id INTEGER PRIMARY KEY,
                 started_at TEXT NOT NULL,
-                paid_until TEXT NOT NULL
+                paid_until TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1
             )
             """
         )
 
         cursor.execute("PRAGMA table_info(locations)")
-        columns = {row[1] for row in cursor.fetchall()}
-        if "user_id" not in columns:
+        loc_columns = {row[1] for row in cursor.fetchall()}
+        if "user_id" not in loc_columns:
             cursor.execute("ALTER TABLE locations ADD COLUMN user_id INTEGER")
+
+        cursor.execute("PRAGMA table_info(subscriptions)")
+        sub_columns = {row[1] for row in cursor.fetchall()}
+        if "is_active" not in sub_columns:
+            cursor.execute(
+                "ALTER TABLE subscriptions ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"
+            )
 
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id);"
@@ -175,9 +183,9 @@ def init_db() -> None:
         conn.close()
 
 
-def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, bool, datetime]:
+def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, bool, bool, datetime]:
     """បង្កើត Free Trial តែពេល User ចុច /start លើកដំបូង។
-    ត្រឡប់ (is_new_user, is_active, paid_until)។
+    ត្រឡប់ (is_new_user, is_disabled, is_time_valid, paid_until)។
     """
     paid_until = now + timedelta(days=TRIAL_DAYS)
     now_text = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -188,8 +196,8 @@ def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, bool, datetim
         cursor = conn.cursor()
         cursor.execute(
             """
-            INSERT OR IGNORE INTO subscriptions (user_id, started_at, paid_until)
-            VALUES (?, ?, ?)
+            INSERT OR IGNORE INTO subscriptions (user_id, started_at, paid_until, is_active)
+            VALUES (?, ?, ?, 1)
             """,
             (user_id, now_text, paid_until_text),
         )
@@ -197,7 +205,7 @@ def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, bool, datetim
         conn.commit()
 
         cursor.execute(
-            "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+            "SELECT paid_until, is_active FROM subscriptions WHERE user_id = ?",
             (user_id,),
         )
         row = cursor.fetchone()
@@ -205,10 +213,13 @@ def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, bool, datetim
         conn.close()
 
     if row is None:
-        return is_new_user, False, paid_until
+        return is_new_user, False, False, paid_until
 
     actual_paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-    return is_new_user, now <= actual_paid_until, actual_paid_until
+    is_active = int(row[1]) == 1
+    is_disabled = not is_active
+    is_time_valid = now <= actual_paid_until
+    return is_new_user, is_disabled, is_time_valid, actual_paid_until
 
 
 def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
@@ -240,13 +251,17 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         conn.close()
 
 
-def check_user_access(user_id: int, now: datetime) -> tuple[bool, datetime | None]:
-    """ពិនិត្យសុពលភាពប៉ុណ្ណោះ មិនបង្កើត Trial ពេលផ្ញើ GPS ទេ។"""
+def check_user_access(
+    user_id: int, now: datetime
+) -> tuple[bool, bool, datetime | None]:
+    """ពិនិត្យសិទ្ធិប្រើប្រាស់។
+    ត្រឡប់ (allowed, is_disabled, paid_until)។
+    """
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+            "SELECT paid_until, is_active FROM subscriptions WHERE user_id = ?",
             (user_id,),
         )
         row = cursor.fetchone()
@@ -254,14 +269,66 @@ def check_user_access(user_id: int, now: datetime) -> tuple[bool, datetime | Non
         conn.close()
 
     if row is None:
-        return False, None
+        return False, False, None
 
     paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-    return now <= paid_until, paid_until
+    is_disabled = int(row[1]) != 1
+    if is_disabled:
+        return False, True, paid_until
+
+    return now <= paid_until, False, paid_until
+
+
+def set_user_active_status(
+    target_user_id: int, active: bool, now: datetime
+) -> tuple[bool, datetime]:
+    """បើក (active=True) ឬ បិទ (active=False) Account របស់ user_id ដោយរក្សា paid_until ដដែល។"""
+    is_active_val = 1 if active else 0
+    default_until = now + timedelta(days=TRIAL_DAYS)
+
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+            (target_user_id,),
+        )
+        row = cursor.fetchone()
+
+        if row is None:
+            cursor.execute(
+                """
+                INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    target_user_id,
+                    now.strftime("%Y-%m-%d %H:%M:%S"),
+                    default_until.strftime("%Y-%m-%d %H:%M:%S"),
+                    is_active_val,
+                ),
+            )
+            paid_until = default_until
+        else:
+            paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+            cursor.execute(
+                """
+                UPDATE subscriptions
+                SET is_active = ?
+                WHERE user_id = ?
+                """,
+                (is_active_val, target_user_id),
+            )
+
+        conn.commit()
+    finally:
+        conn.close()
+
+    return active, paid_until
 
 
 def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> datetime:
-    """បន្ថែមថ្ងៃប្រើប្រាស់ឱ្យ User បន្ទាប់ពីបង់ប្រាក់។"""
+    """បន្ថែមថ្ងៃប្រើប្រាស់ឱ្យ User បន្ទាប់ពីបង់ប្រាក់ និងបើក account ឱ្យសកម្មវិញ។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -284,8 +351,8 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
         if started_at is not None:
             cursor.execute(
                 """
-                INSERT INTO subscriptions (user_id, started_at, paid_until)
-                VALUES (?, ?, ?)
+                INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
+                VALUES (?, ?, ?, 1)
                 """,
                 (
                     target_user_id,
@@ -297,7 +364,7 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
             cursor.execute(
                 """
                 UPDATE subscriptions
-                SET paid_until = ?
+                SET paid_until = ?, is_active = 1
                 WHERE user_id = ?
                 """,
                 (new_paid_until.strftime("%Y-%m-%d %H:%M:%S"), target_user_id),
@@ -413,6 +480,70 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
+async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin បិទ Account User ID៖ /disable <user_id>"""
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    if len(context.args) != 1:
+        await update.message.reply_text(
+            "របៀបប្រើ៖ /disable <user_id>",
+            protect_content=True,
+        )
+        return
+
+    try:
+        target_user_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text(
+            "user_id ត្រូវជាលេខ។",
+            protect_content=True,
+        )
+        return
+
+    _, paid_until = set_user_active_status(target_user_id, active=False, now=kh_now())
+    await update.message.reply_text(
+        f"⛔ បានបិទ Account ID {target_user_id} រួចរាល់។\n"
+        f"• ថ្ងៃផុតកំណត់ដែលរក្សាទុក៖ {paid_until:%Y-%m-%d %H:%M}",
+        protect_content=True,
+    )
+
+
+async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin បើក Account User ID វិញ៖ /enable <user_id>"""
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    if len(context.args) != 1:
+        await update.message.reply_text(
+            "របៀបប្រើ៖ /enable <user_id>",
+            protect_content=True,
+        )
+        return
+
+    try:
+        target_user_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text(
+            "user_id ត្រូវជាលេខ។",
+            protect_content=True,
+        )
+        return
+
+    _, paid_until = set_user_active_status(target_user_id, active=True, now=kh_now())
+    await update.message.reply_text(
+        f"✅ បានបើក Account ID {target_user_id} ឱ្យដំណើរការវិញរួចរាល់។\n"
+        f"• សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M}",
+        protect_content=True,
+    )
+
+
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """User ពិនិត្យស្ថានភាពគណនី និងថ្ងៃសល់៖ /status"""
     if not update.message or not update.effective_user:
@@ -420,13 +551,24 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     user_id = update.effective_user.id
     now = kh_now()
-    allowed, paid_until = check_user_access(user_id, now)
+    allowed, is_disabled, paid_until = check_user_access(user_id, now)
     total_pins, _, _ = get_user_location_stats(user_id)
 
     if paid_until is None:
         await update.message.reply_text(
             f"🆔 Account ID: {user_id}\n"
             f"អ្នកមិនទាន់បានចាប់ផ្ដើមគណនីទេ។ សូមចុច /start ជាមុនសិន។",
+            protect_content=True,
+        )
+        return
+
+    if is_disabled:
+        await update.message.reply_text(
+            f"🆔 Account ID: {user_id}\n"
+            f"⛔ ស្ថានភាព៖ គណនីត្រូវបានបិទបណ្ដោះអាសន្នដោយ Admin\n"
+            f"⏳ សុពលភាពដើមដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
+            f"📍 Pin សរុប៖ {total_pins} Pin\n"
+            f"សូមទាក់ទង Admin ដើម្បីបើកគណនីវិញ។",
             protect_content=True,
         )
         return
@@ -458,7 +600,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     user_id = update.effective_user.id
     now = kh_now()
-    is_new_user, allowed, paid_until = start_trial_if_new(user_id, now)
+    is_new_user, is_disabled, is_time_valid, paid_until = start_trial_if_new(user_id, now)
     total_pins, last_lat, last_lon = get_user_location_stats(user_id)
 
     keyboard = ReplyKeyboardMarkup(
@@ -473,12 +615,24 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if is_new_user:
         header = "សួស្តី! 👋 សូមស្វាគមន៍មកកាន់ MotoTrackKhmer!"
-        status_line = "🟢 គណនីថ្មី (Free Trial) កំពុងដំណើរការ។"
     else:
         header = "សួស្តីត្រឡប់មកវិញ! 👋 ទិន្នន័យរបស់អ្នកត្រូវបានរក្សាទុកដដែល។"
-        status_line = "🟢 គណនីកំពុងដំណើរការ។" if allowed else "🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។"
 
-    if allowed:
+    if is_disabled:
+        message = (
+            f"{header}\n\n"
+            f"🆔 Account ID: {user_id}\n"
+            f"⛔ ស្ថានភាព៖ គណនីរបស់អ្នកត្រូវបានបិទបណ្ដោះអាសន្ន។\n"
+            f"⏳ សុពលភាពដើមដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
+            f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
+            f"សូមទាក់ទង Admin ដើម្បីបើកគណនីរបស់អ្នកវិញ។"
+        )
+    elif is_time_valid:
+        status_line = (
+            "🟢 គណនីថ្មី (Free Trial) កំពុងដំណើរការ។"
+            if is_new_user
+            else "🟢 គណនីកំពុងដំណើរការ។"
+        )
         remaining_text = format_remaining_time(paid_until, now)
         message = (
             f"{header}\n\n"
@@ -494,7 +648,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         message = (
             f"{header}\n\n"
             f"🆔 Account ID: {user_id}\n"
-            f"{status_line}\n"
+            f"🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។\n"
             f"📅 ផុតកំណត់នៅ៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
             f"សូមទាក់ទង Admin ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
@@ -534,7 +688,7 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     new_until = grant_subscription_days(target_user_id, days, kh_now())
     await update.message.reply_text(
-        f"✅ បានបន្ថែម {days} ថ្ងៃឱ្យ Account ID {target_user_id}។\n"
+        f"✅ បានបន្ថែម {days} ថ្ងៃ និងបើក Account ID {target_user_id} រួចរាល់។\n"
         f"សុពលភាពដល់៖ {new_until:%Y-%m-%d %H:%M}",
         protect_content=True,
     )
@@ -555,12 +709,17 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     now = kh_now()
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
-    allowed, paid_until = check_user_access(user_id, now)
+    allowed, is_disabled, paid_until = check_user_access(user_id, now)
     if not allowed:
         if paid_until is None:
             message = (
                 "សូមចុច /start ជាមុនសិន "
                 "ដើម្បីចាប់ផ្ដើម Free Trial ៣ ថ្ងៃរបស់អ្នក។"
+            )
+        elif is_disabled:
+            message = (
+                f"⛔ គណនីរបស់អ្នក (Account ID: {user_id}) ត្រូវបានបិទបណ្ដោះអាសន្នដោយ Admin។\n"
+                f"សូមទាក់ទង Admin ដើម្បីបើកប្រើប្រាស់វិញ។"
             )
         else:
             message = (
@@ -576,7 +735,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         await update.message.reply_text(message, protect_content=True)
 
-        if KHQR_PATH.exists():
+        if not is_disabled and paid_until is not None and KHQR_PATH.exists():
             with KHQR_PATH.open("rb") as qr_file:
                 await update.message.reply_photo(
                     photo=qr_file,
@@ -664,6 +823,8 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("approve", approve_command))
+    app.add_handler(CommandHandler("disable", disable_command))
+    app.add_handler(CommandHandler("enable", enable_command))
     app.add_handler(CommandHandler("backup", backup_command))
     app.add_handler(MessageHandler(filters.LOCATION, handle_location))
 
