@@ -49,44 +49,44 @@ def init_db() -> None:
     """បង្កើត table និង index ដើម្បីបង្កើនល្បឿន និងធានាថាមាន column user_id និង subscriptions។"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA synchronous=NORMAL;")
 
-    cursor.execute("PRAGMA journal_mode=WAL;")
-    cursor.execute("PRAGMA synchronous=NORMAL;")
-
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS locations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            latitude REAL NOT NULL,
-            longitude REAL NOT NULL,
-            timestamp TEXT NOT NULL
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS locations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                latitude REAL NOT NULL,
+                longitude REAL NOT NULL,
+                timestamp TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
 
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS subscriptions (
-            user_id INTEGER PRIMARY KEY,
-            started_at TEXT NOT NULL,
-            paid_until TEXT NOT NULL
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                user_id INTEGER PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                paid_until TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
 
-    cursor.execute("PRAGMA table_info(locations)")
-    columns = {row[1] for row in cursor.fetchall()}
-    if "user_id" not in columns:
-        cursor.execute("ALTER TABLE locations ADD COLUMN user_id INTEGER")
+        cursor.execute("PRAGMA table_info(locations)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "user_id" not in columns:
+            cursor.execute("ALTER TABLE locations ADD COLUMN user_id INTEGER")
 
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id);"
-    )
-
-    conn.commit()
-    conn.close()
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id);"
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, datetime]:
@@ -189,8 +189,10 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
     return new_paid_until
 
 
-def save_location(user_id: int, lat: float, lon: float, timestamp_str: str) -> None:
-    """រក្សាទុកទីតាំងរបស់ User ចូល Database (មិនលុប Pin ចាស់ទេ)។"""
+def save_location_keep_history(
+    user_id: int, lat: float, lon: float, timestamp_str: str
+) -> int:
+    """បន្ថែម Pin ថ្មីចូល table locations ដោយរក្សា Pin ចាស់ទាំងអស់របស់ user_id ដដែល។"""
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
     try:
         cursor = conn.cursor()
@@ -201,7 +203,13 @@ def save_location(user_id: int, lat: float, lon: float, timestamp_str: str) -> N
             """,
             (user_id, lat, lon, timestamp_str),
         )
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (user_id,),
+        )
+        total_pins = int(cursor.fetchone()[0])
         conn.commit()
+        return total_pins
     finally:
         conn.close()
 
@@ -341,7 +349,7 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ទទួលទីតាំង រក្សាទុក បង្កើតផែនទីតាម user_id និងផ្ញើ Link ផែនទី។"""
+    """ទទួលទីតាំង រក្សា Pin ចាស់ទាំងអស់ បន្ថែម Pin ថ្មី និង update ផែនទី"""
     if (
         not update.message
         or not update.message.location
@@ -385,17 +393,17 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 )
         return
 
-    save_location(user_id, lat, lon, now_str)
+    total_pins = save_location_keep_history(user_id, lat, lon, now_str)
     await maybe_backup_after_location()
 
     map_status_note = ""
     try:
-        build_map(user_id)
+        build_map(user_id=user_id, db_path=DB_PATH, output_dir=Path("."))
     except Exception as e:
         print(f"Error building map for user {user_id}: {e}")
         map_status_note = (
             "\n⚠️ មានបញ្ហាតិចតួចពេលបង្កើត file ផែនទី "
-            "តែទីតាំងត្រូវបានរក្សាទុករួចហើយ។"
+            "តែ Pin ទាំងអស់ត្រូវបានរក្សាទុកក្នុង Database រួចហើយ។"
         )
 
     user_map_url = f"{MAP_BASE_URL}/map_{user_id}.html?lat={lat}&lon={lon}"
@@ -403,6 +411,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await update.message.reply_text(
         f"ទទួលបានទីតាំងរួចរាល់!\n"
         f"• Account ID: {user_id}\n"
+        f"• ចំនួន Pin សរុបក្នុងផែនទី: {total_pins} Pin (រក្សា Pin ចាស់ទាំងអស់)\n"
         f"• ម៉ោង: {now_str}\n"
         f"• កូអរដោនេ: {lat:.6f}, {lon:.6f}\n\n"
         f"លីងផែនទីផ្ទាល់ខ្លួន៖\n{user_map_url}\n"
