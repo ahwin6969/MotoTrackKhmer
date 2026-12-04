@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import argparse
@@ -14,18 +15,17 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
-DEFAULT_DB_PATH = Path(os.getenv("DB_PATH", "tada_rider_map.db"))
+DEFAULT_DB_PATH = Path(os.getenv("DB_PATH", "/var/data/tada_rider_map.db"))
 
 
 def get_bot_token() -> str:
     token = os.getenv("BOT_TOKEN", "").strip()
     if not token:
-        raise RuntimeError("មិនទាន់បានកំណត់ BOT_TOKEN ក្នុង Environment Variables ទេ។")
+        raise RuntimeError("BOT_TOKEN មិនទាន់បានកំណត់។")
     return token
 
 
 def get_backup_chat_id() -> str:
-    """យក BACKUP_CHAT_ID ជាមុន ប្រសិនបើគ្មាន នឹងប្រើ ADMIN_USER_ID ឬ ADMIN_ID វិញ។"""
     chat_id = (
         os.getenv("BACKUP_CHAT_ID")
         or os.getenv("ADMIN_USER_ID")
@@ -33,43 +33,65 @@ def get_backup_chat_id() -> str:
         or ""
     ).strip()
     if not chat_id:
-        raise RuntimeError(
-            "មិនទាន់បានកំណត់ BACKUP_CHAT_ID, ADMIN_USER_ID ឬ ADMIN_ID ក្នុង Environment Variables ទេ។"
-        )
+        raise RuntimeError("សូមកំណត់ BACKUP_CHAT_ID។")
     return chat_id
 
 
-def _cleanup_wal_sidecars(db_path: Path) -> None:
-    for suffix in ("-wal", "-shm"):
-        sidecar = Path(f"{db_path}{suffix}")
-        if sidecar.exists():
-            sidecar.unlink(missing_ok=True)
+def verify_database(db_path: Path) -> None:
+    if not db_path.is_file() or db_path.stat().st_size == 0:
+        raise RuntimeError("Database មិនមាន ឬទទេ។")
+
+    conn = sqlite3.connect(str(db_path), timeout=30)
+    try:
+        result = conn.execute("PRAGMA integrity_check").fetchone()
+        if not result or result[0] != "ok":
+            raise RuntimeError(f"Database integrity check failed: {result}")
+
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if not {"locations", "subscriptions"}.issubset(tables):
+            raise RuntimeError("Database មិនមាន tables ដែលត្រូវការ។")
+    finally:
+        conn.close()
 
 
 def create_safe_db_snapshot(
-    db_path: Path = DEFAULT_DB_PATH, dest_dir: Path | None = None
+    db_path: Path = DEFAULT_DB_PATH,
+    dest_dir: Path | None = None,
 ) -> Path:
-    """បង្កើត snapshot របស់ SQLite DB ដោយប្រើ online backup API ដើម្បីកុំឱ្យទិន្នន័យដាច់។"""
+    """SQLite Online Backup API: រួមបញ្ចូលទិន្នន័យដែលនៅក្នុង WAL ផងដែរ។"""
+
     if not db_path.exists():
-        raise FileNotFoundError(f"រកមិនឃើញឯកសារ Database៖ {db_path}")
+        raise FileNotFoundError(f"រកមិនឃើញ Database: {db_path}")
 
     target_dir = dest_dir or Path(tempfile.gettempdir())
     target_dir.mkdir(parents=True, exist_ok=True)
-    ts_str = datetime.now(CAMBODIA_TZ).strftime("%Y%m%d_%H%M%S")
-    snapshot_path = target_dir / f"tada_rider_map_backup_{ts_str}.db"
 
-    src_conn = sqlite3.connect(db_path, timeout=15.0)
+    timestamp = datetime.now(CAMBODIA_TZ).strftime("%Y%m%d_%H%M%S")
+    fd, name = tempfile.mkstemp(
+        prefix=f"mototrack_backup_{timestamp}_",
+        suffix=".db",
+        dir=str(target_dir),
+    )
+    os.close(fd)
+    snapshot = Path(name)
+
     try:
-        src_conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
-        dst_conn = sqlite3.connect(snapshot_path)
-        try:
-            src_conn.backup(dst_conn)
-        finally:
-            dst_conn.close()
-    finally:
-        src_conn.close()
+        with sqlite3.connect(str(db_path), timeout=30) as source:
+            source.execute("PRAGMA busy_timeout=30000")
+            with sqlite3.connect(str(snapshot)) as destination:
+                source.backup(destination, pages=256, sleep=0.05)
 
-    return snapshot_path
+        verify_database(snapshot)
+        return snapshot
+
+    except Exception:
+        snapshot.unlink(missing_ok=True)
+        raise
 
 
 def send_document_to_telegram(
@@ -77,52 +99,60 @@ def send_document_to_telegram(
     caption: str,
     bot_token: str | None = None,
     chat_id: str | None = None,
-    timeout: int = 30,
+    timeout: int = 60,
 ) -> dict:
-    """ផ្ញើឯកសារ backup ទៅកាន់ Telegram chat/channel តាម Bot API។"""
     token = (bot_token or get_bot_token()).strip()
     target_chat = (chat_id or get_backup_chat_id()).strip()
 
     boundary = "----MotoTrackKhmerBackupBoundary"
     url = f"https://api.telegram.org/bot{token}/sendDocument"
 
-    def field_part(name: str, value: str) -> bytes:
+    def field(name: str, value: str) -> bytes:
         return (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
             f"{value}\r\n"
         ).encode("utf-8")
 
-    file_bytes = file_path.read_bytes()
-    safe_filename = file_path.name.replace('"', "").replace("\r", "").replace("\n", "")
+    safe_name = file_path.name.replace('"', "").replace("\r", "").replace("\n", "")
+
     file_header = (
         f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="document"; filename="{safe_filename}"\r\n'
-        f"Content-Type: application/octet-stream\r\n\r\n"
+        f'Content-Disposition: form-data; name="document"; filename="{safe_name}"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
     ).encode("utf-8")
-    footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
 
     body = (
-        field_part("chat_id", target_chat)
-        + field_part("caption", caption)
+        field("chat_id", target_chat)
+        + field("caption", caption)
         + file_header
-        + file_bytes
-        + footer
+        + file_path.read_bytes()
+        + f"\r\n--{boundary}--\r\n".encode("utf-8")
     )
 
-    req = urllib.request.Request(
+    request = urllib.request.Request(
         url,
         data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}"
+        },
         method="POST",
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+        if not result.get("ok"):
+            raise RuntimeError(f"Telegram backup failed: {result}")
+
+        return result
+
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Telegram API HTTP {exc.code}: {detail}") from exc
+        raise RuntimeError(
+            f"Telegram HTTP {exc.code}: {detail}"
+        ) from exc
 
 
 def backup_db_to_telegram(
@@ -130,185 +160,200 @@ def backup_db_to_telegram(
     reason: str = "manual",
     cleanup_snapshot: bool = True,
 ) -> Path:
-    """បង្កើត snapshot នៃ DB ហើយផ្ញើទៅ Telegram។"""
-    now_kh = datetime.now(CAMBODIA_TZ).strftime("%Y-%m-%d %H:%M:%S (UTC+7)")
-    snapshot = create_safe_db_snapshot(db_path=db_path)
-    size_kb = snapshot.stat().st_size / 1024.0
+    snapshot = create_safe_db_snapshot(db_path)
+
+    now = datetime.now(CAMBODIA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    size_kb = snapshot.stat().st_size / 1024
+
     caption = (
-        f"🗄️ MotoTrackKhmer DB Backup\n"
-        f"• មូលហេតុ៖ {reason}\n"
-        f"• ម៉ោងកម្ពុជា៖ {now_kh}\n"
-        f"• ទំហំ៖ {size_kb:.1f} KB"
+        "🗄️ MotoTrackKhmer Database Backup\n"
+        f"• Reason: {reason}\n"
+        f"• Cambodia time: {now} UTC+7\n"
+        f"• Size: {size_kb:.1f} KB"
     )
 
     try:
-        send_document_to_telegram(file_path=snapshot, caption=caption)
+        send_document_to_telegram(snapshot, caption)
         return snapshot
     finally:
-        if cleanup_snapshot and snapshot.exists():
+        if cleanup_snapshot:
             snapshot.unlink(missing_ok=True)
 
 
 def restore_db_from_file(
-    backup_file: Path, target_db: Path = DEFAULT_DB_PATH
+    backup_file: Path,
+    target_db: Path = DEFAULT_DB_PATH,
 ) -> Path:
-    """ស្តារ file backup (.db) ត្រឡប់មកកាន់ target_db ដោយមាន backup file ចាស់ទុកជាមុន។"""
-    if not backup_file.exists():
-        raise FileNotFoundError(f"រកមិនឃើញឯកសារ backup៖ {backup_file}")
+    """ពិនិត្យ Backup និងប្រើ Atomic Replace ដើម្បី Restore។"""
 
-    test_conn = sqlite3.connect(backup_file)
-    try:
-        res = test_conn.execute("PRAGMA integrity_check;").fetchone()
-        if not res or str(res[0]).lower() != "ok":
-            raise RuntimeError(f"ឯកសារ backup ខូច ឬមិនពេញលេញ៖ {res}")
-    finally:
-        test_conn.close()
+    backup_file = Path(backup_file)
+    target_db = Path(target_db)
+
+    verify_database(backup_file)
 
     target_db.parent.mkdir(parents=True, exist_ok=True)
-    if target_db.exists():
-        ts_str = datetime.now(CAMBODIA_TZ).strftime("%Y%m%d_%H%M%S")
-        pre_restore = target_db.with_name(f"{target_db.stem}_before_restore_{ts_str}.db")
-        shutil.copy2(target_db, pre_restore)
 
-    _cleanup_wal_sidecars(target_db)
+    # មិន Restore ជាន់លើ Database ដែលមានទិន្នន័យដោយស្វ័យប្រវត្តិ។
+    if target_db.exists() and target_db.stat().st_size > 0:
+        raise RuntimeError(
+            "Target Database មានរួចហើយ។ "
+            "សូមបង្កើត Backup មុន និងធ្វើ Manual Recovery។"
+        )
 
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        prefix=".restore_", suffix=".db", dir=str(target_db.parent)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".restore_",
+        suffix=".db",
+        dir=str(target_db.parent),
     )
-    os.close(tmp_fd)
-    tmp_path = Path(tmp_name)
-    try:
-        shutil.copy2(backup_file, tmp_path)
-        os.replace(tmp_path, target_db)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    os.close(fd)
+    temp_path = Path(temp_name)
 
-    return target_db
+    try:
+        with sqlite3.connect(str(backup_file)) as source:
+            with sqlite3.connect(str(temp_path)) as destination:
+                source.backup(destination)
+
+        verify_database(temp_path)
+
+        # Rename ជា atomic operation នៅក្នុង filesystem ដូចគ្នា។
+        os.replace(temp_path, target_db)
+
+        return target_db
+
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def restore_latest_db_from_telegram(
     target_db: Path = DEFAULT_DB_PATH,
     bot_token: str | None = None,
     chat_id: str | None = None,
-    timeout: int = 20,
+    timeout: int = 30,
 ) -> Path | None:
-    """ស្វែងរក file backup .db ចុងក្រោយពី Telegram (តាម getUpdates) ហើយ restore ចូល target_db។"""
+    """
+    Best-effort recovery ពី Telegram updates។
+    មិនធានាថាអាចរកឃើញ Backup ចាស់ទាំងអស់ទេ។
+    """
+
     token = (bot_token or get_bot_token()).strip()
-    target_chat_str = (chat_id or get_backup_chat_id()).strip()
+    target_chat = (chat_id or get_backup_chat_id()).strip()
+
+    if Path(target_db).exists() and Path(target_db).stat().st_size > 0:
+        raise RuntimeError("Refusing to overwrite an existing database.")
+
+    query = urllib.parse.urlencode({"limit": 100})
+    updates_url = f"https://api.telegram.org/bot{token}/getUpdates?{query}"
 
     try:
-        target_chat_int = int(target_chat_str)
-    except ValueError:
-        target_chat_int = None
+        with urllib.request.urlopen(updates_url, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
 
-    url = f"https://api.telegram.org/bot{token}/getUpdates?limit=100"
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
+        if not payload.get("ok"):
+            return None
 
-    if not payload.get("ok"):
-        return None
+        target_id = target_chat
 
-    updates = payload.get("result") or []
-    best_file_id: str | None = None
-    best_update_id: int = -1
+        candidates = []
 
-    for upd in reversed(updates):
-        update_id = int(upd.get("update_id", -1))
-        msg = (
-            upd.get("message")
-            or upd.get("channel_post")
-            or upd.get("edited_message")
-            or upd.get("edited_channel_post")
+        for update in payload.get("result", []):
+            message = (
+                update.get("message")
+                or update.get("channel_post")
+                or update.get("edited_message")
+                or update.get("edited_channel_post")
+            )
+            if not message:
+                continue
+
+            chat = message.get("chat") or {}
+            actual_id = str(chat.get("id", ""))
+
+            username = str(chat.get("username") or "")
+            matches = (
+                actual_id == target_id
+                or (
+                    username
+                    and f"@{username}".lower() == target_id.lower()
+                )
+            )
+
+            if not matches:
+                continue
+
+            document = message.get("document") or {}
+            filename = str(document.get("file_name") or "")
+
+            if (
+                filename.startswith("mototrack_backup_")
+                and filename.lower().endswith(".db")
+                and document.get("file_id")
+            ):
+                candidates.append(
+                    (
+                        int(update.get("update_id", -1)),
+                        str(document["file_id"]),
+                    )
+                )
+
+        if not candidates:
+            return None
+
+        _, file_id = max(candidates, key=lambda item: item[0])
+
+        file_info_url = (
+            f"https://api.telegram.org/bot{token}/getFile?"
+            + urllib.parse.urlencode({"file_id": file_id})
         )
-        if not msg:
-            continue
 
-        chat = msg.get("chat") or {}
-        chat_id_val = chat.get("id")
-        chat_username = chat.get("username")
+        with urllib.request.urlopen(file_info_url, timeout=timeout) as response:
+            file_info = json.loads(response.read().decode("utf-8"))
 
-        matches_chat = False
-        if target_chat_int is not None and chat_id_val == target_chat_int:
-            matches_chat = True
-        elif chat_username and f"@{chat_username}".lower() == target_chat_str.lower():
-            matches_chat = True
-        elif str(chat_id_val) == target_chat_str:
-            matches_chat = True
+        if not file_info.get("ok"):
+            return None
 
-        if not matches_chat:
-            continue
+        remote_path = file_info["result"]["file_path"]
+        download_url = f"https://api.telegram.org/file/bot{token}/{remote_path}"
 
-        doc = msg.get("document") or {}
-        file_name = str(doc.get("file_name") or "")
-        file_id = doc.get("file_id")
-        if file_id and file_name.lower().endswith(".db"):
-            if update_id > best_update_id:
-                best_update_id = update_id
-                best_file_id = str(file_id)
-                break
+        with urllib.request.urlopen(download_url, timeout=timeout) as response:
+            data = response.read()
 
-    if not best_file_id:
-        return None
+        fd, temp_name = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        temp_file = Path(temp_name)
 
-    file_info_url = (
-        f"https://api.telegram.org/bot{token}/getFile?file_id={urllib.parse.quote(best_file_id)}"
-    )
-    try:
-        with urllib.request.urlopen(file_info_url, timeout=timeout) as resp:
-            file_info = json.loads(resp.read().decode("utf-8"))
+        try:
+            temp_file.write_bytes(data)
+            return restore_db_from_file(temp_file, Path(target_db))
+        finally:
+            temp_file.unlink(missing_ok=True)
+
     except Exception:
-        return None
-
-    if not file_info.get("ok"):
-        return None
-
-    file_path_remote = (file_info.get("result") or {}).get("file_path")
-    if not file_path_remote:
-        return None
-
-    download_url = f"https://api.telegram.org/file/bot{token}/{file_path_remote}"
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".tg_restore_", suffix=".db")
-    os.close(tmp_fd)
-    tmp_download = Path(tmp_name)
-
-    try:
-        with urllib.request.urlopen(download_url, timeout=timeout) as resp:
-            tmp_download.write_bytes(resp.read())
-
-        return restore_db_from_file(backup_file=tmp_download, target_db=target_db)
-    except Exception:
-        return None
-    finally:
-        if tmp_download.exists():
-            tmp_download.unlink(missing_ok=True)
+        # កុំលាក់ Error ពេលប្រើ Manual Recovery។
+        raise
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Backup or restore tada_rider_map.db via Telegram."
-    )
+    parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_backup = sub.add_parser("backup", help="Backup DB ទៅ Telegram")
-    p_backup.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
-    p_backup.add_argument("--reason", type=str, default="manual")
+    backup = sub.add_parser("backup")
+    backup.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    backup.add_argument("--reason", default="manual")
 
-    p_restore = sub.add_parser("restore", help="Restore DB ពី file backup")
-    p_restore.add_argument("backup_file", type=Path, help="ផ្លូវទៅកាន់ file .db backup")
-    p_restore.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    restore = sub.add_parser("restore")
+    restore.add_argument("backup_file", type=Path)
+    restore.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
 
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+
     if args.command == "backup":
-        backup_db_to_telegram(db_path=args.db, reason=args.reason)
-        print("បាន Backup DB ទៅ Telegram ដោយជោគជ័យ។")
+        backup_db_to_telegram(args.db, args.reason)
+        print("Backup completed successfully.")
+
     elif args.command == "restore":
-        restored = restore_db_from_file(backup_file=args.backup_file, target_db=args.db)
-        print(f"បាន Restore DB ត្រឡប់មក៖ {restored}")
+        result = restore_db_from_file(args.backup_file, args.db)
+        print(f"Restored: {result}")
