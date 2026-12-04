@@ -18,7 +18,11 @@ from telegram.ext import (
     filters,
 )
 
-from db_backup import backup_db_to_telegram, restore_latest_db_from_telegram
+from db_backup import (
+    backup_db_to_telegram,
+    restore_db_from_file,
+    restore_latest_db_from_telegram,
+)
 from export_map import build_map
 
 logging.basicConfig(
@@ -28,6 +32,7 @@ logging.basicConfig(
 logger = logging.getLogger("MotoTrackKhmer")
 
 DB_PATH = Path(os.environ.get("DB_PATH", "tada_rider_map.db"))
+SEED_DB_PATH = Path(os.environ.get("SEED_DB_PATH", "seed_backup.db"))
 MAPS_DIR = Path(os.environ.get("MAPS_DIR", "maps"))
 MAP_BASE_URL = os.environ.get(
     "MAP_BASE_URL",
@@ -40,8 +45,14 @@ ADMIN_USER_ID = int(
     or "7649619488"
 )
 
+raw_admin_username = (
+    os.environ.get("ADMIN_USERNAME") or "@mototrackkhmeradmin"
+).strip()
+ADMIN_USERNAME = (
+    raw_admin_username if raw_admin_username.startswith("@") else f"@{raw_admin_username}"
+)
+
 KHQR_PATH = Path(os.environ.get("KHQR_PATH", "khqr.png"))
-TRIAL_DAYS = int(os.environ.get("TRIAL_DAYS", "3"))
 KH_TZ = timezone(timedelta(hours=7))
 
 AUTO_BACKUP_EVERY_PINS = int(os.environ.get("AUTO_BACKUP_EVERY_PINS", "25"))
@@ -104,8 +115,28 @@ def db_has_data(db_path: Path) -> bool:
         conn.close()
 
 
+def auto_restore_db_if_empty(target_db: Path, seed_db: Path, token: str) -> None:
+    """ស្តារ DB ពី file seed/backup ក្នុង repo ជាមុន បើគ្មានទើបសាកពី Telegram។"""
+    if not AUTO_RESTORE_ON_START or db_has_data(target_db):
+        return
+
+    if seed_db.exists():
+        try:
+            restored = restore_db_from_file(backup_file=seed_db, target_db=target_db)
+            logger.info("Auto-restored DB from seed file '%s' -> '%s'", seed_db, restored)
+            return
+        except Exception as exc:
+            logger.warning("Failed to restore from seed file '%s': %s", seed_db, exc)
+
+    restored_tg = restore_latest_db_from_telegram(target_db=target_db, bot_token=token)
+    if restored_tg:
+        logger.info("Auto-restored DB from Telegram backup: %s", restored_tg)
+    else:
+        logger.info("No seed file or Telegram DB backup found; starting with fresh DB.")
+
+
 def init_db() -> None:
-    """បង្កើត table និង index ដើម្បីបង្កើនល្បឿន និងធានាថាមាន column user_id និង subscriptions។"""
+    """បង្កើត table, column និង index ដើម្បីធានាថា DB មានទម្រង់ពេញលេញ។"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     MAPS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -132,15 +163,23 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS subscriptions (
                 user_id INTEGER PRIMARY KEY,
                 started_at TEXT NOT NULL,
-                paid_until TEXT NOT NULL
+                paid_until TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 0
             )
             """
         )
 
         cursor.execute("PRAGMA table_info(locations)")
-        columns = {row[1] for row in cursor.fetchall()}
-        if "user_id" not in columns:
+        loc_columns = {row[1] for row in cursor.fetchall()}
+        if "user_id" not in loc_columns:
             cursor.execute("ALTER TABLE locations ADD COLUMN user_id INTEGER")
+
+        cursor.execute("PRAGMA table_info(subscriptions)")
+        sub_columns = {row[1] for row in cursor.fetchall()}
+        if "is_active" not in sub_columns:
+            cursor.execute(
+                "ALTER TABLE subscriptions ADD COLUMN is_active INTEGER NOT NULL DEFAULT 0"
+            )
 
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id);"
@@ -150,29 +189,27 @@ def init_db() -> None:
         conn.close()
 
 
-def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, bool, datetime]:
-    """បង្កើត Free Trial តែពេល User ចុច /start លើកដំបូង។
-    ត្រឡប់ (is_new_user, is_active, paid_until)។
+def register_or_get_user(user_id: int, now: datetime) -> tuple[bool, bool, bool, datetime]:
+    """ចុះឈ្មោះ User ថ្មីដោយមិនទាន់បើកសិទ្ធិ (is_active=0, paid_until=now) រហូតដល់ Admin approve។
+    ត្រឡប់ (is_new_user, is_active, is_time_valid, paid_until)។
     """
-    paid_until = now + timedelta(days=TRIAL_DAYS)
     now_text = now.strftime("%Y-%m-%d %H:%M:%S")
-    paid_until_text = paid_until.strftime("%Y-%m-%d %H:%M:%S")
 
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
             """
-            INSERT OR IGNORE INTO subscriptions (user_id, started_at, paid_until)
-            VALUES (?, ?, ?)
+            INSERT OR IGNORE INTO subscriptions (user_id, started_at, paid_until, is_active)
+            VALUES (?, ?, ?, 0)
             """,
-            (user_id, now_text, paid_until_text),
+            (user_id, now_text, now_text),
         )
         is_new_user = cursor.rowcount > 0
         conn.commit()
 
         cursor.execute(
-            "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+            "SELECT paid_until, is_active FROM subscriptions WHERE user_id = ?",
             (user_id,),
         )
         row = cursor.fetchone()
@@ -180,10 +217,12 @@ def start_trial_if_new(user_id: int, now: datetime) -> tuple[bool, bool, datetim
         conn.close()
 
     if row is None:
-        return is_new_user, False, paid_until
+        return is_new_user, False, False, now
 
     actual_paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-    return is_new_user, now <= actual_paid_until, actual_paid_until
+    is_active = int(row[1]) == 1
+    is_time_valid = now < actual_paid_until
+    return is_new_user, is_active, is_time_valid, actual_paid_until
 
 
 def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
@@ -215,13 +254,145 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         conn.close()
 
 
-def check_user_access(user_id: int, now: datetime) -> tuple[bool, datetime | None]:
-    """ពិនិត្យសុពលភាពប៉ុណ្ណោះ មិនបង្កើត Trial ពេលផ្ញើ GPS ទេ។"""
+def get_users_summary_and_page(
+    now: datetime, page: int = 1, page_size: int = 15
+) -> tuple[dict[str, int], list[tuple[int, int, str, int]], int]:
+    """ទាញសង្ខេបស្ថានភាព User ទាំងអស់ និងបញ្ជី User តាមទំព័រ។
+    ត្រឡប់ (summary_dict, rows, total_pages)
+    ដែល rows មានទម្រង់ (user_id, is_active, paid_until_str, pin_count)។
+    """
+    page = max(1, page)
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+
+        cursor.execute(
+            """
+            SELECT
+                s.user_id,
+                s.is_active,
+                s.paid_until,
+                COUNT(l.id) AS pin_count
+            FROM subscriptions s
+            LEFT JOIN locations l ON l.user_id = s.user_id
+            GROUP BY s.user_id, s.is_active, s.paid_until
+            ORDER BY s.user_id ASC
+            """
+        )
+        all_rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    total_users = len(all_rows)
+    active_count = 0
+    pending_or_disabled_count = 0
+    expired_count = 0
+    total_pins_all = 0
+
+    parsed_rows: list[tuple[int, int, str, int]] = []
+    for uid_raw, active_raw, paid_until_str, pins_raw in all_rows:
+        uid = int(uid_raw)
+        is_active = int(active_raw) == 1
+        pins = int(pins_raw)
+        total_pins_all += pins
+
+        try:
+            paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            paid_dt = now
+
+        if not is_active:
+            pending_or_disabled_count += 1
+        elif now >= paid_dt:
+            expired_count += 1
+        else:
+            active_count += 1
+
+        parsed_rows.append((uid, 1 if is_active else 0, paid_until_str, pins))
+
+    total_pages = max(1, (total_users + page_size - 1) // page_size)
+    safe_page = min(page, total_pages)
+    start_idx = (safe_page - 1) * page_size
+    end_idx = start_idx + page_size
+
+    summary = {
+        "total_users": total_users,
+        "active": active_count,
+        "pending_or_disabled": pending_or_disabled_count,
+        "expired": expired_count,
+        "total_pins": total_pins_all,
+        "page": safe_page,
+    }
+    return summary, parsed_rows[start_idx:end_idx], total_pages
+
+
+def get_single_user_details(
+    target_user_id: int,
+) -> tuple[bool, int, str | None, str | None, int, float | None, float | None]:
+    """ទាញព័ត៌មានលម្អិតរបស់ User ម្នាក់សម្រាប់ Admin។
+    ត្រឡប់ (exists, is_active, started_at, paid_until_str, total_pins, last_lat, last_lon)។
+    """
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+            """
+            SELECT started_at, paid_until, is_active
+            FROM subscriptions
+            WHERE user_id = ?
+            """,
+            (target_user_id,),
+        )
+        sub_row = cursor.fetchone()
+
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (target_user_id,),
+        )
+        total_pins = int(cursor.fetchone()[0])
+
+        cursor.execute(
+            """
+            SELECT latitude, longitude
+            FROM locations
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (target_user_id,),
+        )
+        loc_row = cursor.fetchone()
+    finally:
+        conn.close()
+
+    last_lat = float(loc_row[0]) if loc_row else None
+    last_lon = float(loc_row[1]) if loc_row else None
+
+    if sub_row is None:
+        return False, 0, None, None, total_pins, last_lat, last_lon
+
+    return (
+        True,
+        int(sub_row[2]),
+        str(sub_row[0]),
+        str(sub_row[1]),
+        total_pins,
+        last_lat,
+        last_lon,
+    )
+
+
+def check_user_access(
+    user_id: int, now: datetime
+) -> tuple[bool, bool, datetime | None]:
+    """ពិនិត្យសិទ្ធិប្រើប្រាស់។ ត្រូវការ is_active == 1 និង now < paid_until។
+    ត្រឡប់ (allowed, is_pending_approval, paid_until)។
+    """
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT paid_until, is_active FROM subscriptions WHERE user_id = ?",
             (user_id,),
         )
         row = cursor.fetchone()
@@ -229,14 +400,68 @@ def check_user_access(user_id: int, now: datetime) -> tuple[bool, datetime | Non
         conn.close()
 
     if row is None:
-        return False, None
+        return False, True, None
 
     paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-    return now <= paid_until, paid_until
+    is_active = int(row[1]) == 1
+    if not is_active:
+        return False, True, paid_until
+
+    if now >= paid_until:
+        return False, False, paid_until
+
+    return True, False, paid_until
+
+
+def set_user_active_status(
+    target_user_id: int, active: bool, now: datetime
+) -> tuple[bool, datetime]:
+    """បើក (active=True) ឬ បិទ (active=False) Account របស់ user_id ដោយរក្សា paid_until ដដែល។"""
+    is_active_val = 1 if active else 0
+
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+            (target_user_id,),
+        )
+        row = cursor.fetchone()
+
+        if row is None:
+            cursor.execute(
+                """
+                INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    target_user_id,
+                    now.strftime("%Y-%m-%d %H:%M:%S"),
+                    now.strftime("%Y-%m-%d %H:%M:%S"),
+                    is_active_val,
+                ),
+            )
+            paid_until = now
+        else:
+            paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+            cursor.execute(
+                """
+                UPDATE subscriptions
+                SET is_active = ?
+                WHERE user_id = ?
+                """,
+                (is_active_val, target_user_id),
+            )
+
+        conn.commit()
+    finally:
+        conn.close()
+
+    return active, paid_until
 
 
 def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> datetime:
-    """បន្ថែមថ្ងៃប្រើប្រាស់ឱ្យ User បន្ទាប់ពីបង់ប្រាក់។"""
+    """Admin Approve៖ បន្ថែមថ្ងៃប្រើប្រាស់ឱ្យ User និងបើក account (is_active = 1)។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -259,8 +484,8 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
         if started_at is not None:
             cursor.execute(
                 """
-                INSERT INTO subscriptions (user_id, started_at, paid_until)
-                VALUES (?, ?, ?)
+                INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
+                VALUES (?, ?, ?, 1)
                 """,
                 (
                     target_user_id,
@@ -272,7 +497,7 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
             cursor.execute(
                 """
                 UPDATE subscriptions
-                SET paid_until = ?
+                SET paid_until = ?, is_active = 1
                 WHERE user_id = ?
                 """,
                 (new_paid_until.strftime("%Y-%m-%d %H:%M:%S"), target_user_id),
@@ -335,7 +560,7 @@ async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
             return False, err_msg
 
 
-async def scheduled_backup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+async def scheduled_backup_job(context: ContextTypes.DEFAULT_TYPE | None = None) -> None:
     global _new_pins_since_backup
     ok, _ = await trigger_db_backup(reason=f"every_{AUTO_BACKUP_INTERVAL_HOURS:g}h")
     if ok:
@@ -364,7 +589,7 @@ def _background_backup_loop(interval_seconds: float) -> None:
         threading.Event().wait(interval_seconds)
         if _bot_loop and not _bot_loop.is_closed():
             asyncio.run_coroutine_threadsafe(
-                scheduled_backup_job(None),  # type: ignore[arg-type]
+                scheduled_backup_job(None),
                 _bot_loop,
             )
 
@@ -388,6 +613,212 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
+async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin មើលបញ្ជី User ទាំងអស់ដែលបានប្រើ Bot៖ /users [page]"""
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    page = 1
+    if context.args:
+        try:
+            page = max(1, int(context.args[0]))
+        except ValueError:
+            await update.message.reply_text(
+                "របៀបប្រើ៖ /users [ទំព័រ] (ឧទាហរណ៍៖ /users 1)",
+                protect_content=True,
+            )
+            return
+
+    now = kh_now()
+    summary, page_rows, total_pages = get_users_summary_and_page(now, page=page, page_size=15)
+
+    if summary["total_users"] == 0:
+        await update.message.reply_text(
+            "មិនទាន់មាន User ណាម្នាក់បានចុះឈ្មោះក្នុងប្រព័ន្ធនៅឡើយទេ។",
+            protect_content=True,
+        )
+        return
+
+    lines: list[str] = [
+        "📋 បញ្ជី User ទាំងអស់ (MotoTrackKhmer)",
+        f"• User សរុប៖ {summary['total_users']} នាក់",
+        f"• 🟢 កំពុងដំណើរការ៖ {summary['active']} | 🟡 រង់ចាំ/បិទ៖ {summary['pending_or_disabled']} | 🔴 ផុតកំណត់៖ {summary['expired']}",
+        f"• 📍 Pin សរុបទាំងអស់៖ {summary['total_pins']} Pin",
+        f"• ទំព័រ៖ {summary['page']}/{total_pages}",
+        "",
+    ]
+
+    for uid, is_active, paid_until_str, pin_count in page_rows:
+        try:
+            paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            paid_dt = now
+
+        if is_active != 1:
+            badge = "🟡 Pending/Off"
+        elif now >= paid_dt:
+            badge = "🔴 Expired"
+        else:
+            badge = "🟢 Active"
+
+        lines.append(
+            f"• ID <code>{uid}</code> | {badge} | ដល់ {paid_dt:%Y-%m-%d %H:%M} | 📍 {pin_count} Pin"
+        )
+
+    lines.append("\nប្រើ /user &lt;user_id&gt; ដើម្បីមើលព័ត៌មានលម្អិត។")
+
+    await update.message.reply_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        protect_content=True,
+    )
+
+
+async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin មើលព័ត៌មានលម្អិតរបស់ User ម្នាក់៖ /user <user_id>"""
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    args = context.args or []
+    if len(args) != 1:
+        await update.message.reply_text(
+            "របៀបប្រើ៖ /user <user_id>",
+            protect_content=True,
+        )
+        return
+
+    try:
+        target_user_id = int(args[0])
+    except ValueError:
+        await update.message.reply_text(
+            "user_id ត្រូវជាលេខ។",
+            protect_content=True,
+        )
+        return
+
+    now = kh_now()
+    exists, is_active_val, started_at, paid_until_str, total_pins, last_lat, last_lon = (
+        get_single_user_details(target_user_id)
+    )
+
+    if not exists and total_pins == 0:
+        await update.message.reply_text(
+            f"រកមិនឃើញទិន្នន័យសម្រាប់ Account ID {target_user_id} ទេ។",
+            protect_content=True,
+        )
+        return
+
+    paid_dt = (
+        datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        if paid_until_str
+        else now
+    )
+    is_active = is_active_val == 1
+
+    if not exists:
+        status_text = "⚪ មានតែទីតាំង (គ្មាន Subscription)"
+    elif not is_active:
+        status_text = "🟡 រង់ចាំ Approve ឬ ត្រូវបានបិទ (is_active=0)"
+    elif now >= paid_dt:
+        status_text = "🔴 ផុតកំណត់ហើយ"
+    else:
+        status_text = f"🟢 កំពុងដំណើរការ (នៅសល់ {format_remaining_time(paid_dt, now)})"
+
+    map_line = ""
+    if total_pins > 0 and last_lat is not None and last_lon is not None:
+        map_url = f"{MAP_BASE_URL}/map_{target_user_id}.html?lat={last_lat}&lon={last_lon}"
+        map_line = f"\n• ផែនទីចុងក្រោយ៖ {map_url}"
+
+    coord_line = (
+        f"{last_lat:.6f}, {last_lon:.6f}"
+        if last_lat is not None and last_lon is not None
+        else "មិនទាន់មាន"
+    )
+
+    await update.message.reply_text(
+        f"👤 ព័ត៌មាន User ID: <code>{target_user_id}</code>\n"
+        f"• ស្ថានភាព៖ {status_text}\n"
+        f"• ចាប់ផ្តើម៖ {started_at or 'មិនទាន់មាន'}\n"
+        f"• ផុតកំណត់៖ {paid_dt:%Y-%m-%d %H:%M}\n"
+        f"• Pin សរុប៖ {total_pins} Pin\n"
+        f"• កូអរដោនេចុងក្រោយ៖ {coord_line}{map_line}",
+        parse_mode="HTML",
+        protect_content=True,
+    )
+
+
+async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin បិទ Account User ID៖ /disable <user_id>"""
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    args = context.args or []
+    if len(args) != 1:
+        await update.message.reply_text(
+            "របៀបប្រើ៖ /disable <user_id>",
+            protect_content=True,
+        )
+        return
+
+    try:
+        target_user_id = int(args[0])
+    except ValueError:
+        await update.message.reply_text(
+            "user_id ត្រូវជាលេខ។",
+            protect_content=True,
+        )
+        return
+
+    _, paid_until = set_user_active_status(target_user_id, active=False, now=kh_now())
+    await update.message.reply_text(
+        f"⛔ បានបិទ Account ID {target_user_id} រួចរាល់។\n"
+        f"• ថ្ងៃផុតកំណត់ដែលរក្សាទុក៖ {paid_until:%Y-%m-%d %H:%M}",
+        protect_content=True,
+    )
+
+
+async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin បើក Account User ID វិញ៖ /enable <user_id>"""
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    args = context.args or []
+    if len(args) != 1:
+        await update.message.reply_text(
+            "របៀបប្រើ៖ /enable <user_id>",
+            protect_content=True,
+        )
+        return
+
+    try:
+        target_user_id = int(args[0])
+    except ValueError:
+        await update.message.reply_text(
+            "user_id ត្រូវជាលេខ។",
+            protect_content=True,
+        )
+        return
+
+    _, paid_until = set_user_active_status(target_user_id, active=True, now=kh_now())
+    await update.message.reply_text(
+        f"✅ បានបើក Account ID {target_user_id} ឱ្យដំណើរការវិញរួចរាល់។\n"
+        f"• សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M}",
+        protect_content=True,
+    )
+
+
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """User ពិនិត្យស្ថានភាពគណនី និងថ្ងៃសល់៖ /status"""
     if not update.message or not update.effective_user:
@@ -395,13 +826,22 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     user_id = update.effective_user.id
     now = kh_now()
-    allowed, paid_until = check_user_access(user_id, now)
+    allowed, is_pending_or_disabled, paid_until = check_user_access(user_id, now)
     total_pins, _, _ = get_user_location_stats(user_id)
 
-    if paid_until is None:
+    if paid_until is None or is_pending_or_disabled:
+        until_text = (
+            f"{paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)"
+            if paid_until is not None
+            else "មិនទាន់មាន"
+        )
         await update.message.reply_text(
             f"🆔 Account ID: {user_id}\n"
-            f"អ្នកមិនទាន់បានចាប់ផ្ដើមគណនីទេ។ សូមចុច /start ជាមុនសិន។",
+            f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin\n"
+            f"⏳ សុពលភាព៖ {until_text}\n"
+            f"📍 Pin សរុប៖ {total_pins} Pin\n"
+            f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
+            f"ដើម្បីបើកប្រើប្រាស់។",
             protect_content=True,
         )
         return
@@ -413,7 +853,8 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🟢 ស្ថានភាព៖ កំពុងដំណើរការ\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {rem_text}\n"
-            f"📍 Pin សរុប៖ {total_pins} Pin",
+            f"📍 Pin សរុប៖ {total_pins} Pin\n"
+            f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}",
             protect_content=True,
         )
     else:
@@ -421,19 +862,19 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🆔 Account ID: {user_id}\n"
             f"🔴 ស្ថានភាព៖ ផុតកំណត់នៅ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📍 Pin សរុប៖ {total_pins} Pin\n"
-            f"សូមទាក់ទង Admin ដើម្បីបន្តប្រើប្រាស់។",
+            f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់។",
             protect_content=True,
         )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ចាប់ផ្ដើម Free Trial តែពេល User ថ្មីចុច /start លើកដំបូង ហើយរក្សាទិន្នន័យចាស់ដដែល។"""
+    """ចុះឈ្មោះ User ដោយមិនទាន់ផ្ដល់ Trial ស្វ័យប្រវត្តិ — តម្រូវឱ្យ Admin approve។"""
     if not update.message or not update.effective_user:
         return
 
     user_id = update.effective_user.id
     now = kh_now()
-    is_new_user, allowed, paid_until = start_trial_if_new(user_id, now)
+    is_new_user, is_active, is_time_valid, paid_until = register_or_get_user(user_id, now)
     total_pins, last_lat, last_lon = get_user_location_stats(user_id)
 
     keyboard = ReplyKeyboardMarkup(
@@ -446,33 +887,41 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         map_url = f"{MAP_BASE_URL}/map_{user_id}.html?lat={last_lat}&lon={last_lon}"
         map_line = f"\n🗺️ ផែនទីចុងក្រោយ៖ {map_url}"
 
-    if is_new_user:
-        header = "សួស្តី! 👋 សូមស្វាគមន៍មកកាន់ MotoTrackKhmer!"
-        status_line = "🟢 គណនីថ្មី (Free Trial) កំពុងដំណើរការ។"
-    else:
-        header = "សួស្តីត្រឡប់មកវិញ! 👋 ទិន្នន័យរបស់អ្នកត្រូវបានរក្សាទុកដដែល។"
-        status_line = "🟢 គណនីកំពុងដំណើរការ។" if allowed else "🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។"
+    header = (
+        "សួស្តី! 👋 សូមស្វាគមន៍មកកាន់ MotoTrackKhmer!"
+        if is_new_user
+        else "សួស្តីត្រឡប់មកវិញ! 👋 ទិន្នន័យរបស់អ្នកត្រូវបានរក្សាទុកដដែល។"
+    )
 
-    if allowed:
+    if is_active and is_time_valid:
         remaining_text = format_remaining_time(paid_until, now)
         message = (
             f"{header}\n\n"
             f"🆔 Account ID: {user_id}\n"
-            f"{status_line}\n"
+            f"🟢 ស្ថានភាព៖ បាន Approve និងកំពុងដំណើរការ។\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {remaining_text}\n"
+            f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n"
+            f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}\n\n"
+            f"សូមចុចប៊ូតុងខាងក្រោម ដើម្បីផ្ញើទីតាំង GPS។"
+        )
+    elif not is_active:
+        message = (
+            f"{header}\n\n"
+            f"🆔 Account ID: {user_id}\n"
+            f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin។\n"
             f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
-            f"សូមចុចប៊ូតុងខាងក្រោម ដើម្បីផ្ញើទីតាំង GPS "
-            f"និងទទួលបាន Link ផែនទីផ្ទាល់ខ្លួនរបស់អ្នក។"
+            f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
+            f"ដើម្បីបើកសិទ្ធិប្រើប្រាស់។"
         )
     else:
         message = (
             f"{header}\n\n"
             f"🆔 Account ID: {user_id}\n"
-            f"{status_line}\n"
+            f"🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។\n"
             f"📅 ផុតកំណត់នៅ៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
-            f"សូមទាក់ទង Admin ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
+            f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
         )
 
     await update.message.reply_text(
@@ -483,14 +932,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin បន្ថែមថ្ងៃប្រើប្រាស់៖ /approve <user_id> <days>"""
+    """Admin បន្ថែមថ្ងៃប្រើប្រាស់ និងបើក account៖ /approve <user_id> <days>"""
     if not update.message or not update.effective_user:
         return
 
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
-    if len(context.args) != 2:
+    args = context.args or []
+    if len(args) != 2:
         await update.message.reply_text(
             "របៀបប្រើ៖ /approve <user_id> <days>",
             protect_content=True,
@@ -498,8 +948,8 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     try:
-        target_user_id = int(context.args[0])
-        days = int(context.args[1])
+        target_user_id = int(args[0])
+        days = int(args[1])
     except ValueError:
         await update.message.reply_text(
             "user_id និង days ត្រូវជាលេខ។",
@@ -509,14 +959,14 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     new_until = grant_subscription_days(target_user_id, days, kh_now())
     await update.message.reply_text(
-        f"✅ បានបន្ថែម {days} ថ្ងៃឱ្យ Account ID {target_user_id}។\n"
+        f"✅ បាន Approve {days} ថ្ងៃឱ្យ Account ID {target_user_id} រួចរាល់។\n"
         f"សុពលភាពដល់៖ {new_until:%Y-%m-%d %H:%M}",
         protect_content=True,
     )
 
 
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ទទួលទីតាំង រក្សា Pin ចាស់ទាំងអស់ បន្ថែម Pin ថ្មី និង update ផែនទី"""
+    """ទទួលទីតាំងតែសម្រាប់ Account ដែលបាន Admin approve និងមិនទាន់ផុតកំណត់ប៉ុណ្ណោះ។"""
     if (
         not update.message
         or not update.message.location
@@ -530,23 +980,29 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     now = kh_now()
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
-    allowed, paid_until = check_user_access(user_id, now)
+    register_or_get_user(user_id, now)
+    allowed, is_pending_or_disabled, paid_until = check_user_access(user_id, now)
+
     if not allowed:
-        if paid_until is None:
+        if is_pending_or_disabled:
             message = (
-                "សូមចុច /start ជាមុនសិន "
-                "ដើម្បីចាប់ផ្ដើម Free Trial ៣ ថ្ងៃរបស់អ្នក។"
+                f"🟡 គណនីរបស់អ្នក (Account ID: {user_id}) មិនទាន់បាន Approve ពី Admin ទេ។\n\n"
+                f"សូមផ្ញើ Account ID ({user_id}) និងវិក្កយបត្រ (បើមាន) ទៅកាន់ Admin "
+                f"{ADMIN_USERNAME} ដើម្បីបើកប្រើប្រាស់សេវា MotoTrackKhmer៖\n"
+                f"• ម៉ូតូ៖ $2.99\n"
+                f"• កង់បី៖ $2.99\n"
+                f"• ឡាន៖ $4.99"
             )
         else:
             message = (
                 f"⏳ រយៈពេលប្រើប្រាស់របស់អ្នកបានផុតកំណត់ហើយ "
                 f"(ផុតនៅ៖ {paid_until:%Y-%m-%d %H:%M})។\n\n"
                 f"សូមស្កេន KHQR ដើម្បីទូទាត់សេវា MotoTrackKhmer៖\n"
-                f"• ម៉ូតូ៖ $1.99\n"
+                f"• ម៉ូតូ៖ $2.99\n"
                 f"• កង់បី៖ $2.99\n"
                 f"• ឡាន៖ $4.99\n\n"
                 f"បន្ទាប់ពីបង់រួច សូមផ្ញើវិក្កយបត្រ "
-                f"និង Account ID ({user_id}) មក Admin។"
+                f"និង Account ID ({user_id}) មកកាន់ Admin {ADMIN_USERNAME}។"
             )
 
         await update.message.reply_text(message, protect_content=True)
@@ -555,7 +1011,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             with KHQR_PATH.open("rb") as qr_file:
                 await update.message.reply_photo(
                     photo=qr_file,
-                    caption=f"KHQR ទូទាត់ប្រាក់ | Account ID: {user_id}",
+                    caption=f"KHQR ទូទាត់ប្រាក់ | Account ID: {user_id} | Admin: {ADMIN_USERNAME}",
                     protect_content=True,
                 )
         return
@@ -626,13 +1082,7 @@ def main() -> None:
     if not token:
         raise RuntimeError("កំណត់ $env:BOT_TOKEN ជាមុនសិន")
 
-    if AUTO_RESTORE_ON_START and not db_has_data(DB_PATH):
-        restored = restore_latest_db_from_telegram(target_db=DB_PATH, bot_token=token)
-        if restored:
-            logger.info("Auto-restored DB from Telegram backup: %s", restored)
-        else:
-            logger.info("No Telegram DB backup found to auto-restore; starting fresh.")
-
+    auto_restore_db_if_empty(target_db=DB_PATH, seed_db=SEED_DB_PATH, token=token)
     init_db()
 
     app = (
@@ -645,6 +1095,10 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("approve", approve_command))
+    app.add_handler(CommandHandler("disable", disable_command))
+    app.add_handler(CommandHandler("enable", enable_command))
+    app.add_handler(CommandHandler("users", users_command))
+    app.add_handler(CommandHandler("user", user_info_command))
     app.add_handler(CommandHandler("backup", backup_command))
     app.add_handler(MessageHandler(filters.LOCATION, handle_location))
 
