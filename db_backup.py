@@ -158,7 +158,9 @@ def restore_db_from_file(
 
     test_conn = sqlite3.connect(backup_file)
     try:
-        test_conn.execute("PRAGMA integrity_check;").fetchone()
+        res = test_conn.execute("PRAGMA integrity_check;").fetchone()
+        if not res or str(res[0]).lower() != "ok":
+            raise RuntimeError(f"ឯកសារ backup ខូច ឬមិនពេញលេញ៖ {res}")
     finally:
         test_conn.close()
 
