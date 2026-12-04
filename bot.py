@@ -102,6 +102,13 @@ def serve_map(filename):
     return send_from_directory(MAPS_DIR, filename)
 
 
+@flask_app.route("/<path:filename>")
+def serve_map_root(filename):
+    if not MAP_FILE_PATTERN.match(filename):
+        abort(404)
+    return send_from_directory(MAPS_DIR, filename)
+
+
 def kh_now() -> datetime:
     """ត្រឡប់ម៉ោងបច្ចុប្បន្ននៅកម្ពុជា (UTC+7) ជា naive datetime សម្រាប់រក្សាទុកក្នុង DB។"""
     return datetime.now(timezone.utc).astimezone(KH_TZ).replace(tzinfo=None)
@@ -1031,12 +1038,17 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # រក្សាទុក Location
     total_pins = save_location_keep_history(user_id, lat, lon, now_str)
 
-    # បង្កើត Map HTML
+    # បង្កើត Map HTML ដោយផ្គូផ្គង signature ជាមួយ export_map.py
     if build_map is not None:
         async with _map_lock:
             try:
                 map_file = MAPS_DIR / f"map_{user_id}.html"
-                build_map(DB_PATH, user_id, map_file)
+                build_map(
+                    user_id=user_id,
+                    db_path=DB_PATH,
+                    output_path=map_file,
+                    output_dir=MAPS_DIR,
+                )
             except Exception as exc:
                 logger.error("Failed to build map for user %s: %s", user_id, exc)
 
