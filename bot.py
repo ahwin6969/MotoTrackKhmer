@@ -10,7 +10,6 @@ from pathlib import Path
 from flask import Flask, abort, send_from_directory
 from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import (
-    Application,
     ApplicationBuilder,
     CommandHandler,
     ContextTypes,
@@ -18,12 +17,27 @@ from telegram.ext import (
     filters,
 )
 
-from db_backup import (
-    backup_db_to_telegram,
-    restore_db_from_file,
-    restore_latest_db_from_telegram,
-)
-from export_map import build_map
+try:
+    from db_backup import (
+        backup_db_to_telegram,
+        restore_db_from_file,
+        restore_latest_db_from_telegram,
+    )
+except Exception as exc:
+    backup_db_to_telegram = None
+    restore_db_from_file = None
+    restore_latest_db_from_telegram = None
+    logging.getLogger("MotoTrackKhmer").warning(
+        "db_backup import issue: %s", exc
+    )
+
+try:
+    from export_map import build_map
+except Exception as exc:
+    build_map = None
+    logging.getLogger("MotoTrackKhmer").warning(
+        "export_map import issue: %s", exc
+    )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -136,7 +150,7 @@ def auto_restore_db_if_empty(target_db: Path, seed_db: Path, token: str) -> None
     if not AUTO_RESTORE_ON_START or db_has_data(target_db):
         return
 
-    if seed_db.exists():
+    if seed_db.exists() and restore_db_from_file is not None:
         try:
             restored = restore_db_from_file(backup_file=seed_db, target_db=target_db)
             logger.info("Auto-restored DB from seed file '%s' -> '%s'", seed_db, restored)
@@ -144,11 +158,18 @@ def auto_restore_db_if_empty(target_db: Path, seed_db: Path, token: str) -> None
         except Exception as exc:
             logger.warning("Failed to restore from seed file '%s': %s", seed_db, exc)
 
-    restored_tg = restore_latest_db_from_telegram(target_db=target_db, bot_token=token)
-    if restored_tg:
-        logger.info("Auto-restored DB from Telegram backup: %s", restored_tg)
-    else:
-        logger.info("No seed file or Telegram DB backup found; starting with fresh DB.")
+    if restore_latest_db_from_telegram is not None:
+        try:
+            restored_tg = restore_latest_db_from_telegram(
+                target_db=target_db, bot_token=token
+            )
+            if restored_tg:
+                logger.info("Auto-restored DB from Telegram backup: %s", restored_tg)
+                return
+        except Exception as exc:
+            logger.warning("Failed to restore from Telegram backup: %s", exc)
+
+    logger.info("No seed file or Telegram DB backup found; starting with fresh DB.")
 
 
 def init_db() -> None:
@@ -206,9 +227,7 @@ def init_db() -> None:
 
 
 def register_or_get_user(user_id: int, now: datetime) -> tuple[bool, bool, bool, datetime]:
-    """ចុះឈ្មោះ User ថ្មីដោយមិនទាន់បើកសិទ្ធិ (is_active=0, paid_until=now) រហូតដល់ Admin approve។
-    ត្រឡប់ (is_new_user, is_active, is_time_valid, paid_until)។
-    """
+    """ចុះឈ្មោះ User ថ្មីដោយមិនទាន់បើកសិទ្ធិ (is_active=0, paid_until=now) រហូតដល់ Admin approve។"""
     now_text = now.strftime("%Y-%m-%d %H:%M:%S")
 
     conn = get_db_connection()
@@ -277,7 +296,6 @@ def get_users_summary_and_page(
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-
         cursor.execute(
             """
             SELECT
@@ -551,6 +569,8 @@ def format_remaining_time(paid_until: datetime, now: datetime) -> str:
 async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
     if not DB_PATH.exists():
         return False, f"រកមិនឃើញឯកសារ DB៖ {DB_PATH}"
+    if backup_db_to_telegram is None:
+        return False, "មុខងារ backup_db_to_telegram មិនមានក្នុង db_backup.py"
 
     async with _backup_lock:
         try:
@@ -1012,12 +1032,13 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     total_pins = save_location_keep_history(user_id, lat, lon, now_str)
 
     # បង្កើត Map HTML
-    async with _map_lock:
-        try:
-            map_file = MAPS_DIR / f"map_{user_id}.html"
-            build_map(DB_PATH, user_id, map_file)
-        except Exception as exc:
-            logger.error("Failed to build map for user %s: %s", user_id, exc)
+    if build_map is not None:
+        async with _map_lock:
+            try:
+                map_file = MAPS_DIR / f"map_{user_id}.html"
+                build_map(DB_PATH, user_id, map_file)
+            except Exception as exc:
+                logger.error("Failed to build map for user %s: %s", user_id, exc)
 
     map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
     rem_text = format_remaining_time(paid_until, now)
