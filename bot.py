@@ -31,9 +31,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("MotoTrackKhmer")
 
-DB_PATH = Path(os.environ.get("DB_PATH", "tada_rider_map.db"))
+# កំណត់ Path ទៅកាន់ /var/data លើ Render Persistent Disk
+DB_PATH = Path(os.environ.get("DB_PATH", "/var/data/tada_rider_map.db"))
 SEED_DB_PATH = Path(os.environ.get("SEED_DB_PATH", "seed_backup.db"))
-MAPS_DIR = Path(os.environ.get("MAPS_DIR", "maps"))
+MAPS_DIR = Path(os.environ.get("MAPS_DIR", "/var/data/maps"))
 MAP_BASE_URL = os.environ.get(
     "MAP_BASE_URL",
     "https://mototrackkhmer.onrender.com",
@@ -70,6 +71,21 @@ _new_pins_since_backup = 0
 _bot_loop: asyncio.AbstractEventLoop | None = None
 
 MAP_FILE_PATTERN = re.compile(r"^map_\d+\.html$")
+
+# Initialize Flask App
+flask_app = Flask(__name__)
+
+
+@flask_app.route("/")
+def home():
+    return "MotoTrackKhmer Bot & Web Service is running!"
+
+
+@flask_app.route("/maps/<path:filename>")
+def serve_map(filename):
+    if not MAP_FILE_PATTERN.match(filename):
+        abort(404)
+    return send_from_directory(MAPS_DIR, filename)
 
 
 def kh_now() -> datetime:
@@ -257,10 +273,6 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
 def get_users_summary_and_page(
     now: datetime, page: int = 1, page_size: int = 15
 ) -> tuple[dict[str, int], list[tuple[int, int, str, int]], int]:
-    """ទាញសង្ខេបស្ថានភាព User ទាំងអស់ និងបញ្ជី User តាមទំព័រ។
-    ត្រឡប់ (summary_dict, rows, total_pages)
-    ដែល rows មានទម្រង់ (user_id, is_active, paid_until_str, pin_count)។
-    """
     page = max(1, page)
     conn = get_db_connection()
     try:
@@ -329,9 +341,6 @@ def get_users_summary_and_page(
 def get_single_user_details(
     target_user_id: int,
 ) -> tuple[bool, int, str | None, str | None, int, float | None, float | None]:
-    """ទាញព័ត៌មានលម្អិតរបស់ User ម្នាក់សម្រាប់ Admin។
-    ត្រឡប់ (exists, is_active, started_at, paid_until_str, total_pins, last_lat, last_lon)។
-    """
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -385,9 +394,6 @@ def get_single_user_details(
 def check_user_access(
     user_id: int, now: datetime
 ) -> tuple[bool, bool, datetime | None]:
-    """ពិនិត្យសិទ្ធិប្រើប្រាស់។ ត្រូវការ is_active == 1 និង now < paid_until។
-    ត្រឡប់ (allowed, is_pending_approval, paid_until)។
-    """
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -416,7 +422,6 @@ def check_user_access(
 def set_user_active_status(
     target_user_id: int, active: bool, now: datetime
 ) -> tuple[bool, datetime]:
-    """បើក (active=True) ឬ បិទ (active=False) Account របស់ user_id ដោយរក្សា paid_until ដដែល។"""
     is_active_val = 1 if active else 0
 
     conn = get_db_connection()
@@ -461,7 +466,6 @@ def set_user_active_status(
 
 
 def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> datetime:
-    """Admin Approve៖ បន្ថែមថ្ងៃប្រើប្រាស់ឱ្យ User និងបើក account (is_active = 1)។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -513,7 +517,6 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
 def save_location_keep_history(
     user_id: int, lat: float, lon: float, timestamp_str: str
 ) -> int:
-    """បន្ថែម Pin ថ្មីចូល table locations ដោយរក្សា Pin ចាស់ទាំងអស់របស់ user_id ដដែល។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -546,7 +549,6 @@ def format_remaining_time(paid_until: datetime, now: datetime) -> str:
 
 
 async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
-    """Backup Database ទៅ Telegram ដោយប្រើ lock ការពារការជាន់គ្នា។"""
     if not DB_PATH.exists():
         return False, f"រកមិនឃើញឯកសារ DB៖ {DB_PATH}"
 
@@ -584,7 +586,6 @@ async def maybe_backup_after_location() -> None:
 
 
 def _background_backup_loop(interval_seconds: float) -> None:
-    """Fallback timer ប្រសិនបើ JobQueue មិនមាន។"""
     while True:
         threading.Event().wait(interval_seconds)
         if _bot_loop and not _bot_loop.is_closed():
@@ -595,7 +596,6 @@ def _background_backup_loop(interval_seconds: float) -> None:
 
 
 async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin បញ្ជា Backup DB ភ្លាមៗ៖ /backup"""
     if not update.message or not update.effective_user:
         return
 
@@ -614,7 +614,6 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin មើលបញ្ជី User ទាំងអស់ដែលបានប្រើ Bot៖ /users [page]"""
     if not update.message or not update.effective_user:
         return
 
@@ -678,7 +677,6 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin មើលព័ត៌មានលម្អិតរបស់ User ម្នាក់៖ /user <user_id>"""
     if not update.message or not update.effective_user:
         return
 
@@ -732,7 +730,7 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     map_line = ""
     if total_pins > 0 and last_lat is not None and last_lon is not None:
-        map_url = f"{MAP_BASE_URL}/map_{target_user_id}.html?lat={last_lat}&lon={last_lon}"
+        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
         map_line = f"\n• ផែនទីចុងក្រោយ៖ {map_url}"
 
     coord_line = (
@@ -754,7 +752,6 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin បិទ Account User ID៖ /disable <user_id>"""
     if not update.message or not update.effective_user:
         return
 
@@ -787,7 +784,6 @@ async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin បើក Account User ID វិញ៖ /enable <user_id>"""
     if not update.message or not update.effective_user:
         return
 
@@ -820,7 +816,6 @@ async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """User ពិនិត្យស្ថានភាពគណនី និងថ្ងៃសល់៖ /status"""
     if not update.message or not update.effective_user:
         return
 
@@ -868,7 +863,6 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ចុះឈ្មោះ User ដោយមិនទាន់ផ្ដល់ Trial ស្វ័យប្រវត្តិ — តម្រូវឱ្យ Admin approve។"""
     if not update.message or not update.effective_user:
         return
 
@@ -884,7 +878,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     map_line = ""
     if total_pins > 0 and last_lat is not None and last_lon is not None:
-        map_url = f"{MAP_BASE_URL}/map_{user_id}.html?lat={last_lat}&lon={last_lon}"
+        map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
         map_line = f"\n🗺️ ផែនទីចុងក្រោយ៖ {map_url}"
 
     header = (
@@ -932,7 +926,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin បន្ថែមថ្ងៃប្រើប្រាស់ និងបើក account៖ /approve <user_id> <days>"""
     if not update.message or not update.effective_user:
         return
 
@@ -966,7 +959,6 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ទទួលទីតាំងតែសម្រាប់ Account ដែលបាន Admin approve និងមិនទាន់ផុតកំណត់ប៉ុណ្ណោះ។"""
     if (
         not update.message
         or not update.message.location
@@ -1005,126 +997,92 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 f"និង Account ID ({user_id}) មកកាន់ Admin {ADMIN_USERNAME}។"
             )
 
-        await update.message.reply_text(message, protect_content=True)
-
         if KHQR_PATH.exists():
-            with KHQR_PATH.open("rb") as qr_file:
+            with open(KHQR_PATH, "rb") as photo:
                 await update.message.reply_photo(
-                    photo=qr_file,
-                    caption=f"KHQR ទូទាត់ប្រាក់ | Account ID: {user_id} | Admin: {ADMIN_USERNAME}",
+                    photo=photo,
+                    caption=message,
                     protect_content=True,
                 )
+        else:
+            await update.message.reply_text(message, protect_content=True)
         return
 
+    # រក្សាទុក Location
     total_pins = save_location_keep_history(user_id, lat, lon, now_str)
-    await maybe_backup_after_location()
 
-    map_status_note = ""
+    # បង្កើត Map HTML
     async with _map_lock:
         try:
-            await asyncio.to_thread(
-                build_map,
-                user_id=user_id,
-                db_path=DB_PATH,
-                output_dir=MAPS_DIR,
-            )
+            map_file = MAPS_DIR / f"map_{user_id}.html"
+            build_map(DB_PATH, user_id, map_file)
         except Exception as exc:
-            logger.exception("Error building map for user %s: %s", user_id, exc)
-            map_status_note = (
-                "\n⚠️ មានបញ្ហាតិចតួចពេលបង្កើត file ផែនទី "
-                "តែ Pin ទាំងអស់ត្រូវបានរក្សាទុកក្នុង Database រួចហើយ។"
-            )
+            logger.error("Failed to build map for user %s: %s", user_id, exc)
 
-    user_map_url = f"{MAP_BASE_URL}/map_{user_id}.html?lat={lat}&lon={lon}"
+    map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
+    rem_text = format_remaining_time(paid_until, now)
 
     await update.message.reply_text(
-        f"ទទួលបានទីតាំងរួចរាល់!\n"
-        f"• Account ID: {user_id}\n"
-        f"• ចំនួន Pin សរុបក្នុងផែនទី: {total_pins} Pin (រក្សា Pin ចាស់ទាំងអស់)\n"
-        f"• ម៉ោង: {now_str}\n"
-        f"• កូអរដោនេ: {lat:.6f}, {lon:.6f}\n\n"
-        f"លីងផែនទីផ្ទាល់ខ្លួន៖\n{user_map_url}\n"
-        f"{map_status_note}",
+        f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ!📍 (Pin សរុប៖ {total_pins})\n"
+        f"🕒 ម៉ោង៖ {now_str}\n"
+        f"⏳ សុពលភាពនៅសល់៖ {rem_text}\n\n"
+        f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
         protect_content=True,
     )
 
-
-web_app = Flask(__name__)
-
-
-@web_app.get("/")
-def health_check():
-    return "MotoTrackKhmer is running", 200
-
-
-@web_app.get("/<path:filename>")
-def serve_map_file(filename: str):
-    if not MAP_FILE_PATTERN.match(filename):
-        abort(404)
-    file_path = MAPS_DIR / filename
-    if not file_path.is_file():
-        abort(404)
-    return send_from_directory(MAPS_DIR.resolve(), filename)
-
-
-def start_web_server() -> None:
-    port = int(os.environ.get("PORT", 10000))
-    web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
-
-
-async def on_post_init(application: Application) -> None:
-    global _bot_loop
-    _bot_loop = asyncio.get_running_loop()
+    await maybe_backup_after_location()
 
 
 def main() -> None:
-    token = (os.environ.get("BOT_TOKEN") or "").strip()
+    global _bot_loop
+    token = os.environ.get("BOT_TOKEN")
     if not token:
-        raise RuntimeError("កំណត់ $env:BOT_TOKEN ជាមុនសិន")
+        logger.error("No BOT_TOKEN provided in environment variables.")
+        return
 
-    auto_restore_db_if_empty(target_db=DB_PATH, seed_db=SEED_DB_PATH, token=token)
+    # ១. ធានាថា DB ត្រូវបង្កើត និង Auto-restore បើទទេ
     init_db()
+    auto_restore_db_if_empty(DB_PATH, SEED_DB_PATH, token)
 
-    app = (
-        ApplicationBuilder()
-        .token(token)
-        .post_init(on_post_init)
-        .build()
+    # ២. បង្កើត Telegram Application
+    application = ApplicationBuilder().token(token).build()
+
+    # Add Handlers
+    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("status", status_command))
+    application.add_handler(CommandHandler("approve", approve_command))
+    application.add_handler(CommandHandler("enable", enable_command))
+    application.add_handler(CommandHandler("disable", disable_command))
+    application.add_handler(CommandHandler("users", users_command))
+    application.add_handler(CommandHandler("user", user_info_command))
+    application.add_handler(CommandHandler("backup", backup_command))
+    application.add_handler(MessageHandler(filters.LOCATION, handle_location))
+
+    # ៣. រៀបចំ Background Backup Task
+    if application.job_queue:
+        application.job_queue.run_repeating(
+            scheduled_backup_job,
+            interval=AUTO_BACKUP_INTERVAL_HOURS * 3600,
+            first=300,
+        )
+    else:
+        t = threading.Thread(
+            target=_background_backup_loop,
+            args=(AUTO_BACKUP_INTERVAL_HOURS * 3600,),
+            daemon=True,
+        )
+        t.start()
+
+    # ៤. រត់ Flask web server ក្នុង Background Thread សម្រាប់ render map លើ Render
+    port = int(os.environ.get("PORT", "10000"))
+    flask_thread = threading.Thread(
+        target=lambda: flask_app.run(host="0.0.0.0", port=port, use_reloader=False),
+        daemon=True,
     )
+    flask_thread.start()
 
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("status", status_command))
-    app.add_handler(CommandHandler("approve", approve_command))
-    app.add_handler(CommandHandler("disable", disable_command))
-    app.add_handler(CommandHandler("enable", enable_command))
-    app.add_handler(CommandHandler("users", users_command))
-    app.add_handler(CommandHandler("user", user_info_command))
-    app.add_handler(CommandHandler("backup", backup_command))
-    app.add_handler(MessageHandler(filters.LOCATION, handle_location))
-
-    if AUTO_BACKUP_INTERVAL_HOURS > 0:
-        interval_seconds = AUTO_BACKUP_INTERVAL_HOURS * 3600
-        if app.job_queue:
-            app.job_queue.run_repeating(
-                scheduled_backup_job,
-                interval=interval_seconds,
-                first=interval_seconds,
-            )
-            logger.info(
-                "Scheduled backup enabled every %.2f hours via JobQueue.",
-                AUTO_BACKUP_INTERVAL_HOURS,
-            )
-        else:
-            logger.warning("JobQueue is None; starting fallback background backup thread.")
-            threading.Thread(
-                target=_background_backup_loop,
-                args=(interval_seconds,),
-                daemon=True,
-            ).start()
-
-    threading.Thread(target=start_web_server, daemon=True).start()
-    logger.info("Bot is running...")
-    app.run_polling()
+    logger.info("Starting MotoTrackKhmer Bot...")
+    application.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
