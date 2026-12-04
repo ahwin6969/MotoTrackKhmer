@@ -11,8 +11,8 @@ import tempfile
 from typing import Any
 from zoneinfo import ZoneInfo
 
-DEFAULT_DB_PATH = Path(os.environ.get("DB_PATH", "tada_rider_map.db"))
-DEFAULT_OUTPUT_DIR = Path(os.environ.get("MAPS_DIR", "."))
+DEFAULT_DB_PATH = Path(os.environ.get("DB_PATH", "/var/data/tada_rider_map.db"))
+DEFAULT_OUTPUT_DIR = Path(os.environ.get("MAPS_DIR", "/var/data/maps"))
 DEFAULT_USER_ID = 7649619488
 CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
 
