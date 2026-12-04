@@ -254,6 +254,134 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         conn.close()
 
 
+def get_users_summary_and_page(
+    now: datetime, page: int = 1, page_size: int = 15
+) -> tuple[dict[str, int], list[tuple[int, int, str, int]], int]:
+    """ទាញសង្ខេបស្ថានភាព User ទាំងអស់ និងបញ្ជី User តាមទំព័រ។
+    ត្រឡប់ (summary_dict, rows, total_pages)
+    ដែល rows មានទម្រង់ (user_id, is_active, paid_until_str, pin_count)។
+    """
+    page = max(1, page)
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+
+        cursor.execute(
+            """
+            SELECT
+                s.user_id,
+                s.is_active,
+                s.paid_until,
+                COUNT(l.id) AS pin_count
+            FROM subscriptions s
+            LEFT JOIN locations l ON l.user_id = s.user_id
+            GROUP BY s.user_id, s.is_active, s.paid_until
+            ORDER BY s.user_id ASC
+            """
+        )
+        all_rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    total_users = len(all_rows)
+    active_count = 0
+    pending_or_disabled_count = 0
+    expired_count = 0
+    total_pins_all = 0
+
+    parsed_rows: list[tuple[int, int, str, int]] = []
+    for uid_raw, active_raw, paid_until_str, pins_raw in all_rows:
+        uid = int(uid_raw)
+        is_active = int(active_raw) == 1
+        pins = int(pins_raw)
+        total_pins_all += pins
+
+        try:
+            paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            paid_dt = now
+
+        if not is_active:
+            pending_or_disabled_count += 1
+        elif now >= paid_dt:
+            expired_count += 1
+        else:
+            active_count += 1
+
+        parsed_rows.append((uid, 1 if is_active else 0, paid_until_str, pins))
+
+    total_pages = max(1, (total_users + page_size - 1) // page_size)
+    safe_page = min(page, total_pages)
+    start_idx = (safe_page - 1) * page_size
+    end_idx = start_idx + page_size
+
+    summary = {
+        "total_users": total_users,
+        "active": active_count,
+        "pending_or_disabled": pending_or_disabled_count,
+        "expired": expired_count,
+        "total_pins": total_pins_all,
+        "page": safe_page,
+    }
+    return summary, parsed_rows[start_idx:end_idx], total_pages
+
+
+def get_single_user_details(
+    target_user_id: int,
+) -> tuple[bool, int, str | None, str | None, int, float | None, float | None]:
+    """ទាញព័ត៌មានលម្អិតរបស់ User ម្នាក់សម្រាប់ Admin។
+    ត្រឡប់ (exists, is_active, started_at, paid_until_str, total_pins, last_lat, last_lon)។
+    """
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT started_at, paid_until, is_active
+            FROM subscriptions
+            WHERE user_id = ?
+            """,
+            (target_user_id,),
+        )
+        sub_row = cursor.fetchone()
+
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (target_user_id,),
+        )
+        total_pins = int(cursor.fetchone()[0])
+
+        cursor.execute(
+            """
+            SELECT latitude, longitude
+            FROM locations
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (target_user_id,),
+        )
+        loc_row = cursor.fetchone()
+    finally:
+        conn.close()
+
+    last_lat = float(loc_row[0]) if loc_row else None
+    last_lon = float(loc_row[1]) if loc_row else None
+
+    if sub_row is None:
+        return False, 0, None, None, total_pins, last_lat, last_lon
+
+    return (
+        True,
+        int(sub_row[2]),
+        str(sub_row[0]),
+        str(sub_row[1]),
+        total_pins,
+        last_lat,
+        last_lon,
+    )
+
+
 def check_user_access(
     user_id: int, now: datetime
 ) -> tuple[bool, bool, datetime | None]:
@@ -432,7 +560,7 @@ async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
             return False, err_msg
 
 
-async def scheduled_backup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+async def scheduled_backup_job(context: ContextTypes.DEFAULT_TYPE | None = None) -> None:
     global _new_pins_since_backup
     ok, _ = await trigger_db_backup(reason=f"every_{AUTO_BACKUP_INTERVAL_HOURS:g}h")
     if ok:
@@ -461,7 +589,7 @@ def _background_backup_loop(interval_seconds: float) -> None:
         threading.Event().wait(interval_seconds)
         if _bot_loop and not _bot_loop.is_closed():
             asyncio.run_coroutine_threadsafe(
-                scheduled_backup_job(None),  # type: ignore[arg-type]
+                scheduled_backup_job(None),
                 _bot_loop,
             )
 
@@ -485,6 +613,146 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
+async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin មើលបញ្ជី User ទាំងអស់ដែលបានប្រើ Bot៖ /users [page]"""
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    page = 1
+    if context.args:
+        try:
+            page = max(1, int(context.args[0]))
+        except ValueError:
+            await update.message.reply_text(
+                "របៀបប្រើ៖ /users [ទំព័រ] (ឧទាហរណ៍៖ /users 1)",
+                protect_content=True,
+            )
+            return
+
+    now = kh_now()
+    summary, page_rows, total_pages = get_users_summary_and_page(now, page=page, page_size=15)
+
+    if summary["total_users"] == 0:
+        await update.message.reply_text(
+            "មិនទាន់មាន User ណាម្នាក់បានចុះឈ្មោះក្នុងប្រព័ន្ធនៅឡើយទេ។",
+            protect_content=True,
+        )
+        return
+
+    lines: list[str] = [
+        "📋 បញ្ជី User ទាំងអស់ (MotoTrackKhmer)",
+        f"• User សរុប៖ {summary['total_users']} នាក់",
+        f"• 🟢 កំពុងដំណើរការ៖ {summary['active']} | 🟡 រង់ចាំ/បិទ៖ {summary['pending_or_disabled']} | 🔴 ផុតកំណត់៖ {summary['expired']}",
+        f"• 📍 Pin សរុបទាំងអស់៖ {summary['total_pins']} Pin",
+        f"• ទំព័រ៖ {summary['page']}/{total_pages}",
+        "",
+    ]
+
+    for uid, is_active, paid_until_str, pin_count in page_rows:
+        try:
+            paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            paid_dt = now
+
+        if is_active != 1:
+            badge = "🟡 Pending/Off"
+        elif now >= paid_dt:
+            badge = "🔴 Expired"
+        else:
+            badge = "🟢 Active"
+
+        lines.append(
+            f"• ID <code>{uid}</code> | {badge} | ដល់ {paid_dt:%Y-%m-%d %H:%M} | 📍 {pin_count} Pin"
+        )
+
+    lines.append("\nប្រើ /user &lt;user_id&gt; ដើម្បីមើលព័ត៌មានលម្អិត។")
+
+    await update.message.reply_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        protect_content=True,
+    )
+
+
+async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin មើលព័ត៌មានលម្អិតរបស់ User ម្នាក់៖ /user <user_id>"""
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    args = context.args or []
+    if len(args) != 1:
+        await update.message.reply_text(
+            "របៀបប្រើ៖ /user <user_id>",
+            protect_content=True,
+        )
+        return
+
+    try:
+        target_user_id = int(args[0])
+    except ValueError:
+        await update.message.reply_text(
+            "user_id ត្រូវជាលេខ។",
+            protect_content=True,
+        )
+        return
+
+    now = kh_now()
+    exists, is_active_val, started_at, paid_until_str, total_pins, last_lat, last_lon = (
+        get_single_user_details(target_user_id)
+    )
+
+    if not exists and total_pins == 0:
+        await update.message.reply_text(
+            f"រកមិនឃើញទិន្នន័យសម្រាប់ Account ID {target_user_id} ទេ។",
+            protect_content=True,
+        )
+        return
+
+    paid_dt = (
+        datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        if paid_until_str
+        else now
+    )
+    is_active = is_active_val == 1
+
+    if not exists:
+        status_text = "⚪ មានតែទីតាំង (គ្មាន Subscription)"
+    elif not is_active:
+        status_text = "🟡 រង់ចាំ Approve ឬ ត្រូវបានបិទ (is_active=0)"
+    elif now >= paid_dt:
+        status_text = "🔴 ផុតកំណត់ហើយ"
+    else:
+        status_text = f"🟢 កំពុងដំណើរការ (នៅសល់ {format_remaining_time(paid_dt, now)})"
+
+    map_line = ""
+    if total_pins > 0 and last_lat is not None and last_lon is not None:
+        map_url = f"{MAP_BASE_URL}/map_{target_user_id}.html?lat={last_lat}&lon={last_lon}"
+        map_line = f"\n• ផែនទីចុងក្រោយ៖ {map_url}"
+
+    coord_line = (
+        f"{last_lat:.6f}, {last_lon:.6f}"
+        if last_lat is not None and last_lon is not None
+        else "មិនទាន់មាន"
+    )
+
+    await update.message.reply_text(
+        f"👤 ព័ត៌មាន User ID: <code>{target_user_id}</code>\n"
+        f"• ស្ថានភាព៖ {status_text}\n"
+        f"• ចាប់ផ្តើម៖ {started_at or 'មិនទាន់មាន'}\n"
+        f"• ផុតកំណត់៖ {paid_dt:%Y-%m-%d %H:%M}\n"
+        f"• Pin សរុប៖ {total_pins} Pin\n"
+        f"• កូអរដោនេចុងក្រោយ៖ {coord_line}{map_line}",
+        parse_mode="HTML",
+        protect_content=True,
+    )
+
+
 async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin បិទ Account User ID៖ /disable <user_id>"""
     if not update.message or not update.effective_user:
@@ -493,7 +761,8 @@ async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
-    if len(context.args) != 1:
+    args = context.args or []
+    if len(args) != 1:
         await update.message.reply_text(
             "របៀបប្រើ៖ /disable <user_id>",
             protect_content=True,
@@ -501,7 +770,7 @@ async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     try:
-        target_user_id = int(context.args[0])
+        target_user_id = int(args[0])
     except ValueError:
         await update.message.reply_text(
             "user_id ត្រូវជាលេខ។",
@@ -525,7 +794,8 @@ async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
-    if len(context.args) != 1:
+    args = context.args or []
+    if len(args) != 1:
         await update.message.reply_text(
             "របៀបប្រើ៖ /enable <user_id>",
             protect_content=True,
@@ -533,7 +803,7 @@ async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     try:
-        target_user_id = int(context.args[0])
+        target_user_id = int(args[0])
     except ValueError:
         await update.message.reply_text(
             "user_id ត្រូវជាលេខ។",
@@ -669,7 +939,8 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
-    if len(context.args) != 2:
+    args = context.args or []
+    if len(args) != 2:
         await update.message.reply_text(
             "របៀបប្រើ៖ /approve <user_id> <days>",
             protect_content=True,
@@ -677,8 +948,8 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     try:
-        target_user_id = int(context.args[0])
-        days = int(context.args[1])
+        target_user_id = int(args[0])
+        days = int(args[1])
     except ValueError:
         await update.message.reply_text(
             "user_id និង days ត្រូវជាលេខ។",
@@ -718,7 +989,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 f"🟡 គណនីរបស់អ្នក (Account ID: {user_id}) មិនទាន់បាន Approve ពី Admin ទេ។\n\n"
                 f"សូមផ្ញើ Account ID ({user_id}) និងវិក្កយបត្រ (បើមាន) ទៅកាន់ Admin "
                 f"{ADMIN_USERNAME} ដើម្បីបើកប្រើប្រាស់សេវា MotoTrackKhmer៖\n"
-                f"• ម៉ូតូ៖ $1.99\n"
+                f"• ម៉ូតូ៖ $2.99\n"
                 f"• កង់បី៖ $2.99\n"
                 f"• ឡាន៖ $4.99"
             )
@@ -727,7 +998,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 f"⏳ រយៈពេលប្រើប្រាស់របស់អ្នកបានផុតកំណត់ហើយ "
                 f"(ផុតនៅ៖ {paid_until:%Y-%m-%d %H:%M})។\n\n"
                 f"សូមស្កេន KHQR ដើម្បីទូទាត់សេវា MotoTrackKhmer៖\n"
-                f"• ម៉ូតូ៖ $1.99\n"
+                f"• ម៉ូតូ៖ $2.99\n"
                 f"• កង់បី៖ $2.99\n"
                 f"• ឡាន៖ $4.99\n\n"
                 f"បន្ទាប់ពីបង់រួច សូមផ្ញើវិក្កយបត្រ "
@@ -826,6 +1097,8 @@ def main() -> None:
     app.add_handler(CommandHandler("approve", approve_command))
     app.add_handler(CommandHandler("disable", disable_command))
     app.add_handler(CommandHandler("enable", enable_command))
+    app.add_handler(CommandHandler("users", users_command))
+    app.add_handler(CommandHandler("user", user_info_command))
     app.add_handler(CommandHandler("backup", backup_command))
     app.add_handler(MessageHandler(filters.LOCATION, handle_location))
 
