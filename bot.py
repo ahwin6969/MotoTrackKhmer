@@ -784,6 +784,7 @@ async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"• ថ្ងៃផុតកំណត់ដែលរក្សាទុក៖ {paid_until:%Y-%m-%d %H:%M}",
         protect_content=True,
     )
+    asyncio.create_task(trigger_db_backup(reason=f"disable_{target_user_id}"))
 
 
 async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -817,6 +818,7 @@ async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"• សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M}",
         protect_content=True,
     )
+    asyncio.create_task(trigger_db_backup(reason=f"enable_{target_user_id}"))
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -963,6 +965,7 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"សុពលភាពដល់៖ {new_until:%Y-%m-%d %H:%M}",
         protect_content=True,
     )
+    asyncio.create_task(trigger_db_backup(reason=f"approve_{target_user_id}"))
 
 
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
