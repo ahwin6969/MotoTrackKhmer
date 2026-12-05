@@ -628,21 +628,18 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       const raw = String(noteText ?? "").trim();
       if (!raw) return 0;
 
-      // ផ្តល់អាទិភាពដល់លេខដែលមានភ្ជាប់ ៛ ឬ រៀល
       const rielMatch = raw.match(/(\d[\d,\s]*(?:\.\d+)?)\s*(?:៛|រៀល)/i);
       if (rielMatch) {{
         const num = parseFloat(rielMatch[1].replace(/[,\s]/g, ""));
         return Number.isFinite(num) ? Math.round(num) : 0;
       }}
 
-      // គាំទ្រទម្រង់ k ដូចជា 2k, 2.5k
       const kMatch = raw.match(/(\d+(?:\.\d+)?)\s*k\b/i);
       if (kMatch) {{
         const num = parseFloat(kMatch[1]);
         return Number.isFinite(num) ? Math.round(num * 1000) : 0;
       }}
 
-      // ស្រង់លេខដំបូងដែលមានក្នុង note (ឧទាហរណ៍៖ 5000 ឬ 6,500)
       const anyNumMatch = raw.match(/(\d[\d,]*)/);
       if (anyNumMatch) {{
         const num = parseInt(anyNumMatch[1].replace(/,/g, ""), 10);
