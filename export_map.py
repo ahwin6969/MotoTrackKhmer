@@ -1,164 +1,64 @@
-from __future__ import annotations
-
-import argparse
-from datetime import datetime
 import html
 import json
 import os
-from pathlib import Path
 import sqlite3
-import tempfile
-from typing import Any
-from zoneinfo import ZoneInfo
+from datetime import datetime
+from pathlib import Path
 
 DEFAULT_DB_PATH = Path(os.environ.get("DB_PATH", "/var/data/tada_rider_map.db"))
-DEFAULT_OUTPUT_DIR = Path(os.environ.get("MAPS_DIR", "/var/data/maps"))
-DEFAULT_USER_ID = 7649619488
-CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
+DEFAULT_MAPS_DIR = Path(os.environ.get("MAPS_DIR", "/var/data/maps"))
+DRAFT_TEMP_USER_BASE = 8888800000
 
 
-def parse_cambodia_datetime(timestamp_value: Any) -> datetime | None:
-    """បំលែង timestamp ទៅជា datetime តាមម៉ោងកម្ពុជា (UTC+7)។"""
-    if timestamp_value is None:
-        return None
-
-    raw_ts = str(timestamp_value).strip()
-    if not raw_ts:
-        return None
-
-    dt: datetime | None = None
-
-    try:
-        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-    except ValueError:
-        for fmt in (
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%d %H:%M",
-            "%d/%m/%Y %H:%M:%S",
-            "%d/%m/%Y %H:%M",
-        ):
-            try:
-                dt = datetime.strptime(raw_ts, fmt)
-                break
-            except ValueError:
-                continue
-
-    if dt is None:
-        return None
-
-    if dt.tzinfo is not None:
-        return dt.astimezone(CAMBODIA_TZ)
-    return dt.replace(tzinfo=CAMBODIA_TZ)
-
-
-def classify_time_period(timestamp_value: Any) -> dict[str, str]:
-    """កំណត់ពណ៌ និងស្លាកតាមម៉ោង (UTC+7) ពី timestamp របស់ទិន្នន័យ។"""
-    dt = parse_cambodia_datetime(timestamp_value)
-    if dt is None:
-        return {
-            "label": "មិនស្គាល់ម៉ោង",
-            "color_name": "ស",
-            "hex": "#FFFFFF",
-            "emoji": "⚪",
-        }
-
-    hour = dt.hour
-    if 6 <= hour < 12:
-        return {
-            "label": "ពេលព្រឹក (6:00 AM – 11:59 AM)",
-            "color_name": "ស",
-            "hex": "#FFFFFF",
-            "emoji": "⚪",
-        }
-    if 12 <= hour < 16:
-        return {
-            "label": "ពេលរសៀល (12:00 PM – 3:59 PM)",
-            "color_name": "លឿង",
-            "hex": "#FFD54F",
-            "emoji": "🟡",
-        }
-    if 16 <= hour < 18:
-        return {
-            "label": "ពេលល្ងាច (4:00 PM – 5:59 PM)",
-            "color_name": "ប្រផេះ",
-            "hex": "#9E9E9E",
-            "emoji": "🩶",
-        }
-    return {
-        "label": "ពេលយប់ – ទៀបភ្លឺ (6:00 PM – 5:59 AM)",
-        "color_name": "ខ្មៅ",
-        "hex": "#121212",
-        "emoji": "⚫",
-    }
-
-
-def ensure_indexes(conn: sqlite3.Connection) -> None:
-    """បង្កើត Index លើតារាង locations និងកំណត់ WAL mode ដើម្បីស្ថិតស្ថេរ និងលឿន។"""
-    table_exists = conn.execute(
-        """
-        SELECT 1
-        FROM sqlite_master
-        WHERE type = 'table' AND name = 'locations'
-        """
-    ).fetchone()
-    if not table_exists:
-        return
-
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=15000;")
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_locations_user_id ON locations(user_id)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id)"
-    )
-    conn.commit()
-
-
-def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str, Any]]:
-    """ទាញទិន្នន័យទីតាំងចាស់-ថ្មីរបស់ user ពី SQLite ដោយរក្សាលំដាប់ និងត្រងកូអរដោនេ។"""
+def _load_locations_from_db(
+    user_id: int | None,
+    db_path: Path,
+) -> list[dict]:
     if not db_path.exists():
-        raise FileNotFoundError(f"រកមិនឃើញឯកសារមូលដ្ឋានទិន្នន័យ៖ {db_path}")
+        return []
 
-    with sqlite3.connect(db_path, timeout=30.0) as conn:
-        conn.row_factory = sqlite3.Row
-        ensure_indexes(conn)
-
-        columns = {
-            row[1]
-            for row in conn.execute("PRAGMA table_info(locations)").fetchall()
-        }
-        has_is_deleted = "is_deleted" in columns
-
-        query = """
-            SELECT id, user_id, latitude, longitude, timestamp
-            FROM locations
-        """
-        conditions: list[str] = []
-        params: list[Any] = []
-
-        if has_is_deleted:
-            conditions.append("COALESCE(is_deleted, 0) = 0")
-
-        if user_id is not None:
-            conditions.append("user_id = ?")
-            params.append(user_id)
-
-        if conditions:
-            query += " WHERE " + " AND ".join(conditions)
-
-        query += " ORDER BY id ASC"
-
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=15000;")
         cursor = conn.cursor()
-        cursor.execute(query, params)
-        rows = cursor.fetchall()
 
-    valid_points: list[dict[str, Any]] = []
+        cursor.execute("PRAGMA table_info(locations)")
+        cols = {row[1] for row in cursor.fetchall()}
+        has_user_id = "user_id" in cols
+        has_note = "note" in cols
+
+        note_select = "note" if has_note else "'' AS note"
+
+        if user_id is not None and has_user_id:
+            cursor.execute(
+                f"""
+                SELECT id, user_id, latitude, longitude, timestamp, {note_select}
+                FROM locations
+                WHERE user_id = ?
+                ORDER BY id ASC
+                """,
+                (user_id,),
+            )
+        else:
+            cursor.execute(
+                f"""
+                SELECT id, user_id, latitude, longitude, timestamp, {note_select}
+                FROM locations
+                ORDER BY id ASC
+                """
+            )
+
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    points: list[dict] = []
     for row in rows:
+        loc_id = row[0]
+        row_uid = row[1]
         try:
-            lat = float(row["latitude"])
-            lon = float(row["longitude"])
+            lat = float(row[2])
+            lon = float(row[3])
         except (TypeError, ValueError):
             continue
 
@@ -167,416 +67,409 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
         if lat == 0.0 and lon == 0.0:
             continue
 
-        dt = parse_cambodia_datetime(row["timestamp"])
-        date_str = dt.strftime("%Y-%m-%d") if dt is not None else ""
-        formatted_ts = (
-            dt.strftime("%Y-%m-%d %H:%M:%S")
-            if dt is not None
-            else str(row["timestamp"] or "")
-        )
-        period = classify_time_period(row["timestamp"])
-        valid_points.append(
+        ts_str = str(row[4] or "").strip()
+        note_str = str(row[5] or "").strip()
+
+        points.append(
             {
-                "id": row["id"],
-                "user_id": row["user_id"],
+                "id": int(loc_id) if loc_id is not None else None,
+                "user_id": int(row_uid) if row_uid is not None else user_id,
                 "lat": lat,
                 "lon": lon,
-                "timestamp": formatted_ts,
-                "date": date_str,
-                "label": period["label"],
-                "hex": period["hex"],
-                "emoji": period["emoji"],
+                "timestamp": ts_str,
+                "note": note_str,
             }
         )
 
-    return valid_points
+    return points
 
 
-def _safe_json_for_script(data: Any) -> str:
-    """ការពារការបិទ tag </script> ដោយចៃដន្យក្នុង JSON។"""
-    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
-
-
-def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
-    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ជាមួយព្រួញទីតាំងផ្ទាល់ខ្លួន និង Directions ទៅ Pin។"""
-    title_target = f"User {user_id}" if user_id is not None else "All Riders"
-    safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
-    points_json = _safe_json_for_script(points)
-    storage_key_json = _safe_json_for_script(
-        f"mototrack_hidden_pins_{user_id if user_id is not None else 'all'}"
+def _render_map_html(
+    points: list[dict],
+    user_id: int | None = None,
+    is_draft_preview: bool = False,
+    real_user_id: int | None = None,
+) -> str:
+    points_json = json.dumps(points, ensure_ascii=False)
+    effective_target_uid = (
+        user_id
+        if user_id is not None
+        else (points[0]["user_id"] if points and points[0].get("user_id") is not None else 0)
     )
+
+    if is_draft_preview and real_user_id is not None:
+        title_text = html.escape(f"MotoTrackKhmer — Draft Preview ({real_user_id})")
+    elif user_id is not None:
+        title_text = html.escape(f"MotoTrackKhmer — User {user_id}")
+    else:
+        title_text = "MotoTrackKhmer — Map"
 
     return f"""<!DOCTYPE html>
 <html lang="km">
 <head>
-  <meta charset="utf-8" />
+  <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{safe_title}</title>
+  <title>{title_text}</title>
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
     crossorigin=""
   />
   <style>
+    * {{ box-sizing: border-box; }}
     html, body, #map {{
       height: 100%;
       width: 100%;
       margin: 0;
       padding: 0;
+      font-family: "Noto Sans Khmer", system-ui, -apple-system, sans-serif;
     }}
     .top-controls {{
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      z-index: 1000;
       display: flex;
-      gap: 6px;
       align-items: center;
-      justify-content: flex-end;
+      gap: 8px;
       flex-wrap: wrap;
     }}
-    .setting-btn {{
-      background: rgba(30, 41, 59, 0.96);
-      color: #ffffff;
-      border: 1px solid #0f172a;
-      border-radius: 8px;
-      padding: 7px 12px;
-      font-family: "Noto Sans Khmer", sans-serif;
+    .pill-btn {{
+      background: #ffffff;
+      color: #0f172a;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 8px 12px;
       font-size: 13px;
       font-weight: 700;
       cursor: pointer;
-      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+      box-shadow: 0 3px 10px rgba(15, 23, 42, 0.16);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }}
-    .setting-btn:hover {{
-      background: #0f172a;
+    .pill-btn.active-dark {{
+      background: #1e293b;
+      color: #ffffff;
+      border-color: #1e293b;
     }}
-    .fit-btn {{
-      background: rgba(255, 255, 255, 0.96);
+    .settings-panel {{
+      position: fixed;
+      top: 58px;
+      right: 12px;
+      width: 344px;
+      max-width: calc(100vw - 24px);
+      max-height: calc(100vh - 185px);
+      overflow-y: auto;
+      z-index: 1001;
+      background: #ffffff;
       color: #0f172a;
-      border: 1px solid #cbd5e1;
-      border-radius: 8px;
-      padding: 7px 10px;
-      font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12.5px;
-      font-weight: 700;
-      cursor: pointer;
-      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.16);
-    }}
-    .fit-btn:hover {{
-      background: #f1f5f9;
-    }}
-    .fit-btn.active {{
-      background: #eff6ff;
-      border-color: #2563eb;
-      color: #1d4ed8;
-    }}
-    .settings-drawer {{
+      border-radius: 14px;
+      padding: 14px;
+      box-shadow: 0 12px 30px rgba(15, 23, 42, 0.24);
+      border: 1px solid #e2e8f0;
       display: none;
-      background: rgba(255, 255, 255, 0.98);
-      padding: 12px 14px;
-      border-radius: 10px;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
-      font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12.5px;
-      color: #111827;
-      width: 288px;
-      max-width: 88vw;
-      border-top: 3px solid #1e293b;
-      margin-top: 6px;
     }}
-    .settings-drawer.open {{
+    .settings-panel.open {{
       display: block;
     }}
-    .drawer-header {{
+    .panel-header {{
       display: flex;
       justify-content: space-between;
       align-items: center;
+      margin-bottom: 10px;
+    }}
+    .panel-title {{
+      font-size: 15px;
       font-weight: 700;
-      margin-bottom: 8px;
-      padding-bottom: 6px;
-      border-bottom: 1px solid #e2e8f0;
+      color: #0f172a;
     }}
-    .pin-badge {{
-      background: #e0f2fe;
-      color: #075985;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11.5px;
+    .rem-badge {{
+      color: #1d4ed8;
+      font-size: 13px;
       font-weight: 700;
     }}
-    .drawer-row {{
-      margin-bottom: 8px;
-    }}
-    .drawer-row label {{
-      display: block;
-      font-weight: 700;
-      margin-bottom: 4px;
-      font-size: 12px;
-    }}
-    .checkbox-row {{
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 12px;
-      font-weight: 600;
-      margin-bottom: 8px;
-      cursor: pointer;
-    }}
-    .settings-drawer select {{
+    select.seq-select {{
       width: 100%;
-      font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
-      padding: 6px 8px;
-      border-radius: 6px;
+      padding: 9px 10px;
+      border-radius: 8px;
       border: 1px solid #cbd5e1;
-      background: #fff;
+      background: #f8fafc;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #0f172a;
     }}
-    .pin-meta {{
+    .detail-box {{
+      margin-top: 10px;
       background: #f8fafc;
       border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12.5px;
+      line-height: 1.7;
+      color: #1e293b;
+    }}
+    .note-pill {{
+      display: inline-block;
+      background: #fef3c7;
+      color: #92400e;
+      border: 1px solid #fde68a;
+      padding: 2px 8px;
       border-radius: 6px;
-      padding: 7px 9px;
+      font-weight: 700;
+      margin: 2px 0 4px;
+    }}
+    .dir-card {{
+      margin-top: 10px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 10px;
+    }}
+    .dir-hint {{
       font-size: 12px;
+      color: #334155;
       line-height: 1.5;
       margin-bottom: 8px;
-      color: #334155;
-    }}
-    .dir-box {{
-      background: #eff6ff;
-      border: 1px solid #bfdbfe;
-      border-radius: 8px;
-      padding: 8px 10px;
-      margin-bottom: 8px;
-      font-size: 12px;
-      color: #1e3a8a;
-      line-height: 1.45;
-    }}
-    .dir-summary {{
-      font-weight: 700;
-      margin-bottom: 6px;
     }}
     .dir-actions {{
       display: flex;
+      align-items: center;
       gap: 6px;
-      flex-wrap: wrap;
     }}
     .btn-dir {{
       flex: 1;
       background: #2563eb;
       color: #ffffff;
       border: none;
-      border-radius: 6px;
-      padding: 6px 9px;
-      font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12.5px;
       font-weight: 700;
       cursor: pointer;
     }}
-    .btn-dir:hover:not(:disabled) {{
-      background: #1d4ed8;
-    }}
-    .btn-dir:disabled {{
-      opacity: 0.45;
-      cursor: not-allowed;
-    }}
-    .btn-gmaps {{
-      background: #0f766e;
+    .btn-gmap {{
+      flex: 1;
+      background: #065f46;
       color: #ffffff;
       border: none;
-      border-radius: 6px;
-      padding: 6px 9px;
-      font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12.5px;
       font-weight: 700;
       cursor: pointer;
       text-decoration: none;
-      display: inline-flex;
-      align-items: center;
+      text-align: center;
     }}
-    .btn-gmaps:hover {{
-      background: #115e59;
-    }}
-    .btn-clear-dir {{
+    .btn-x {{
       background: #ffffff;
       color: #334155;
       border: 1px solid #cbd5e1;
-      border-radius: 6px;
-      padding: 6px 8px;
-      font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 11.5px;
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 13px;
+      font-weight: 700;
       cursor: pointer;
     }}
-    .btn-clear-dir:hover {{
-      background: #f1f5f9;
-    }}
-    .card-actions {{
-      display: flex;
+    .action-grid {{
+      display: grid;
+      grid-template-columns: 1.1fr 1fr 0.75fr;
       gap: 6px;
-      flex-wrap: wrap;
+      margin-top: 10px;
     }}
-    .btn-delete {{
-      flex: 1;
-      background: #dc2626;
+    .btn-del-red {{
+      background: #ef4444;
       color: #ffffff;
       border: none;
-      border-radius: 6px;
-      padding: 6px 10px;
-      font-family: "Noto Sans Khmer", sans-serif;
+      border-radius: 8px;
+      padding: 8px 8px;
       font-size: 12px;
       font-weight: 700;
       cursor: pointer;
     }}
-    .btn-delete:hover:not(:disabled) {{
-      background: #b91c1c;
-    }}
-    .btn-delete:disabled {{
-      opacity: 0.45;
+    .btn-del-red:disabled {{
+      background: #fca5a5;
       cursor: not-allowed;
     }}
-    .btn-secondary {{
+    .btn-sec {{
       background: #f1f5f9;
-      color: #1e293b;
+      color: #0f172a;
       border: 1px solid #cbd5e1;
-      border-radius: 6px;
-      padding: 6px 8px;
-      font-family: "Noto Sans Khmer", sans-serif;
+      border-radius: 8px;
+      padding: 8px 8px;
       font-size: 12px;
+      font-weight: 700;
       cursor: pointer;
     }}
-    .btn-secondary:hover {{
-      background: #e2e8f0;
-    }}
-    .status-note {{
-      margin-top: 7px;
-      font-size: 11px;
-      color: #475569;
-      line-height: 1.4;
-    }}
-    .user-arrow-wrap {{
-      width: 44px;
-      height: 44px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      pointer-events: none;
-    }}
-    .user-arrow-disc {{
-      width: 34px;
-      height: 34px;
-      border-radius: 50%;
-      background: #ffffff;
-      box-shadow: 0 3px 10px rgba(15, 23, 42, 0.28);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      border: 1.5px solid rgba(37, 99, 235, 0.25);
-    }}
-    .user-arrow-rotator {{
-      width: 22px;
-      height: 22px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      transform-origin: center center;
-      transition: transform 0.15s ease-out;
-    }}
-    .legend {{
-      background: rgba(255, 255, 255, 0.94);
-      padding: 9px 12px;
+    .btn-clear-db {{
+      width: 100%;
+      margin-top: 8px;
+      background: #fef2f2;
+      color: #dc2626;
+      border: 1px solid #fecaca;
       border-radius: 8px;
-      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
-      font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12.5px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }}
+    .db-footer {{
+      margin-top: 8px;
+      font-size: 11.5px;
+      color: #475569;
+    }}
+    .legend-card {{
+      position: fixed;
+      bottom: 14px;
+      right: 12px;
+      z-index: 1000;
+      background: rgba(255, 255, 255, 0.96);
+      color: #0f172a;
+      border-radius: 14px;
+      padding: 10px 12px;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+      border: 1px solid #e2e8f0;
+      font-size: 12px;
       line-height: 1.55;
-      color: #1f2937;
+      min-width: 205px;
     }}
     .legend-title {{
       font-weight: 700;
-      margin-bottom: 5px;
+      font-size: 12.5px;
+      margin-bottom: 6px;
     }}
     .legend-item {{
       display: flex;
       align-items: center;
       gap: 8px;
+      margin: 3px 0;
     }}
-    .swatch {{
-      width: 11px;
-      height: 11px;
+    .dot {{
+      width: 12px;
+      height: 12px;
       border-radius: 50%;
-      border: 1px solid #374151;
       display: inline-block;
+      border: 1.5px solid #334155;
       flex-shrink: 0;
+    }}
+    .toast-msg {{
+      position: fixed;
+      bottom: 14px;
+      left: 12px;
+      z-index: 1200;
+      background: #0f172a;
+      color: #ffffff;
+      padding: 9px 13px;
+      border-radius: 10px;
+      font-size: 12px;
+      font-weight: 600;
+      display: none;
+      max-width: 300px;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
+    }}
+    .toast-msg.show {{
+      display: block;
     }}
   </style>
 </head>
 <body>
+  <div class="top-controls">
+    <button class="pill-btn" onclick="goToMyLocation()">➤ ទីតាំងខ្ញុំ</button>
+    <button class="pill-btn" onclick="cycleTileLayer()">🎯 ផ្ទៃផែនទី</button>
+    <button id="settingsToggleBtn" class="pill-btn active-dark" onclick="toggleSettingsPanel()">⚙️ កំណត់</button>
+  </div>
+
+  <div id="settingsPanel" class="settings-panel open">
+    <div class="panel-header">
+      <div class="panel-title">⚙️ កំណត់ Pin</div>
+      <div class="rem-badge">Pin នៅសល់៖ <span id="remCount">0</span></div>
+    </div>
+
+    <select id="pinSeqSelect" class="seq-select" onchange="onPinSeqChange()"></select>
+
+    <div class="detail-box" id="pinDetailBox"></div>
+
+    <div class="dir-card">
+      <div class="dir-hint">ជ្រើស Pin មួយ រួចចុច «Directions» ដើម្បីមើលផ្លូវពីទីតាំងអ្នក។</div>
+      <div class="dir-actions">
+        <button class="btn-dir" onclick="openDirections()">🧭 Directions</button>
+        <a id="googleMapsLink" class="btn-gmap" href="#" target="_blank" rel="noopener">Google Maps</a>
+        <button class="btn-x" onclick="clearSelection()" title="បិទការជ្រើស">×</button>
+      </div>
+    </div>
+
+    <div class="action-grid">
+      <button id="btnDeletePin" class="btn-del-red" onclick="deleteSelectedPin()">Delete Pin</button>
+      <button class="btn-sec" onclick="reloadPins()">🔄 ផ្ទុកឡើងវិញ</button>
+      <button class="btn-sec" onclick="exportJson()">💾 JSON</button>
+    </div>
+
+    <button class="btn-clear-db" onclick="clearAllPins()">🧹 លុប Pin ទាំងអស់របស់ User (ពី DB)</button>
+
+    <div class="db-footer">Pin ដែលនៅសល់ក្នុង DB៖ <span id="dbRemCount">0</span> Pin</div>
+  </div>
+
+  <div class="legend-card">
+    <div class="legend-title">ពន្យល់ពណ៌តាមពេលវេលា (UTC+7)</div>
+    <div class="legend-item"><span class="dot" style="background:#ffffff;"></span> 6:00 AM – 11:59 AM</div>
+    <div class="legend-item"><span class="dot" style="background:#facc15;"></span> 12:00 PM – 3:59 PM</div>
+    <div class="legend-item"><span class="dot" style="background:#cbd5e1;"></span> 4:00 PM – 5:59 PM</div>
+    <div class="legend-item"><span class="dot" style="background:#111827;"></span> 6:00 PM – 5:59 AM</div>
+    <div class="legend-item">
+      <span class="dot" style="background:#16a34a;border-color:#16a34a;"></span> ចំណុចចាប់ផ្តើម ·
+      <span class="dot" style="background:#ef4444;border-color:#ef4444;"></span> ចុងក្រោយ
+    </div>
+  </div>
+
+  <div id="toastMsg" class="toast-msg"></div>
   <div id="map"></div>
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    crossorigin=""
+  ></script>
   <script>
-    const initialPoints = {points_json};
-    const storageKey = {storage_key_json};
+    const TARGET_USER_ID = {int(effective_target_uid)};
+    const IS_DRAFT_PREVIEW = TARGET_USER_ID >= {DRAFT_TEMP_USER_BASE};
+    const MAP_MODE = IS_DRAFT_PREVIEW ? "draft" : "live";
+    let points = {points_json};
+    let selectedIdx = Math.max(0, points.length - 1);
+    let myLatLng = null;
+    let markerLayers = [];
+    let routeLine = null;
 
-    function loadHiddenSet() {{
-      try {{
-        const raw = localStorage.getItem(storageKey);
-        const parsed = raw ? JSON.parse(raw) : [];
-        return new Set(Array.isArray(parsed) ? parsed : []);
-      }} catch (_) {{
-        return new Set();
-      }}
-    }}
+    const initCenter = points.length > 0
+      ? [points[points.length - 1].lat, points[points.length - 1].lon]
+      : [11.579165, 104.869469];
 
-    function saveHiddenSet(setObj) {{
-      try {{
-        localStorage.setItem(storageKey, JSON.stringify([...setObj]));
-      }} catch (_) {{}}
-    }}
+    const map = L.map("map", {{ zoomControl: true }}).setView(initCenter, 15);
 
-    const hiddenPinKeys = loadHiddenSet();
-    let selectedPinKey = null;
-    let showRouteLine = true;
-
-    // ស្ថានភាពទីតាំងផ្ទាល់ខ្លួន & ទិសដៅព្រួញ
-    let userPos = null; // {{ lat, lon, heading }}
-    let userMarker = null;
-    let userAccuracyCircle = null;
-    let followUserLocation = false;
-    let activeDirectionTarget = null; // point object
-
-    const indexedPoints = initialPoints.map((p, idx) => ({{
-      key: p.id !== null && p.id !== undefined ? `id_${{p.id}}` : `idx_${{idx}}_${{p.lat}}_${{p.lon}}`,
-      point: p,
-      index: idx
-    }}));
-
-    const params = new URLSearchParams(window.location.search);
-    const qLat = parseFloat(params.get("lat"));
-    const qLon = parseFloat(params.get("lon"));
-
-    let defaultCenter = [11.5564, 104.9282]; // ភ្នំពេញ
-    let defaultZoom = 13;
-
-    if (!Number.isNaN(qLat) && !Number.isNaN(qLon)) {{
-      defaultCenter = [qLat, qLon];
-      defaultZoom = 16;
-    }} else if (indexedPoints.length > 0) {{
-      const last = indexedPoints[indexedPoints.length - 1].point;
-      defaultCenter = [last.lat, last.lon];
-      defaultZoom = 15;
-    }}
-
-    const map = L.map("map").setView(defaultCenter, defaultZoom);
-
-    L.tileLayer(
-      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
+    const tileConfigs = [
       {{
-        maxZoom: 19,
-        attribution: "Tiles &copy; Esri"
+        url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
+        attr: "Tiles &copy; Esri"
+      }},
+      {{
+        url: "https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png",
+        attr: "&copy; OpenStreetMap contributors"
       }}
-    ).addTo(map);
+    ];
+    let currentTileIdx = 0;
+    let activeTileLayer = L.tileLayer(tileConfigs[0].url, {{
+      maxZoom: 19,
+      attribution: tileConfigs[0].attr
+    }}).addTo(map);
 
-    const routeLayer = L.layerGroup().addTo(map);
-    const directionLayer = L.layerGroup().addTo(map);
-    const markersLayer = L.layerGroup().addTo(map);
+    function showToast(msg) {{
+      const el = document.getElementById("toastMsg");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => el.classList.remove("show"), 3000);
+    }}
 
-    function escapeHtml(value) {{
-      return String(value ?? "")
+    function escapeHtml(val) {{
+      return String(val ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
@@ -584,9 +477,70 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         .replace(/'/g, "&#39;");
     }}
 
-    function haversineKm(lat1, lon1, lat2, lon2) {{
-      const R = 6371;
-      const toRad = deg => (deg * Math.PI) / 180;
+    function toggleSettingsPanel() {{
+      const panel = document.getElementById("settingsPanel");
+      const btn = document.getElementById("settingsToggleBtn");
+      const open = panel.classList.toggle("open");
+      btn.classList.toggle("active-dark", open);
+    }}
+
+    function cycleTileLayer() {{
+      currentTileIdx = (currentTileIdx + 1) % tileConfigs.length;
+      map.removeLayer(activeTileLayer);
+      const cfg = tileConfigs[currentTileIdx];
+      activeTileLayer = L.tileLayer(cfg.url, {{
+        maxZoom: 19,
+        attribution: cfg.attr
+      }}).addTo(map);
+      showToast("បានប្ដូរផ្ទៃផែនទី");
+    }}
+
+    function goToMyLocation() {{
+      if (!navigator.geolocation) {{
+        showToast("ឧបករណ៍មិនគាំទ្រ GPS ទេ");
+        return;
+      }}
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {{
+          myLatLng = [pos.coords.latitude, pos.coords.longitude];
+          map.setView(myLatLng, 16);
+          renderDetail();
+        }},
+        () => showToast("មិនអាចទាញទីតាំងបច្ចុប្បន្នបានទេ")
+      );
+    }}
+
+    function parseTimestamp(ts) {{
+      if (!ts) return null;
+      const d = new Date(String(ts).trim().replace(" ", "T"));
+      return Number.isNaN(d.getTime()) ? null : d;
+    }}
+
+    function getPinColor(ts, isFirst, isLast) {{
+      if (isFirst) return "#16a34a";
+      if (isLast) return "#ef4444";
+      const d = parseTimestamp(ts);
+      const h = d ? d.getHours() : 12;
+      if (h >= 6 && h < 12) return "#ffffff";
+      if (h >= 12 && h < 16) return "#facc15";
+      if (h >= 16 && h < 18) return "#cbd5e1";
+      return "#111827";
+    }}
+
+    function extractFare(note) {{
+      const raw = String(note || "").trim();
+      if (!raw) return null;
+      const riel = raw.match(/(\d[\d,\s]*(?:\.\d+)?)\s*(?:៛|រៀល)/i);
+      if (riel) return Math.round(parseFloat(riel[1].replace(/[,\s]/g, "")));
+      const kMatch = raw.match(/(\d+(?:\.\d+)?)\s*k\b/i);
+      if (kMatch) return Math.round(parseFloat(kMatch[1]) * 1000);
+      const num = raw.match(/(\d[\d,]*)/);
+      return num ? parseInt(num[1].replace(/,/g, ""), 10) : null;
+    }}
+
+    function distanceMeters(lat1, lon1, lat2, lon2) {{
+      const R = 6371000;
+      const toRad = (deg) => (deg * Math.PI) / 180;
       const dLat = toRad(lat2 - lat1);
       const dLon = toRad(lon2 - lon1);
       const a =
@@ -595,556 +549,207 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }}
 
-    function bearingDeg(lat1, lon1, lat2, lon2) {{
-      const toRad = deg => (deg * Math.PI) / 180;
-      const toDeg = rad => (rad * 180) / Math.PI;
-      const dLon = toRad(lon2 - lon1);
-      const y = Math.sin(dLon) * Math.cos(toRad(lat2));
-      const x =
-        Math.cos(toRad(lat1)) * Math.sin(toRad(lat2)) -
-        Math.sin(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.cos(dLon);
-      return (toDeg(Math.atan2(y, x)) + 360) % 360;
-    }}
-
-    function formatDistance(km) {{
-      if (km < 1) return `${{Math.round(km * 1000)}} m`;
-      return `${{km.toFixed(2)}} km`;
-    }}
-
-    function formatDurationSec(sec) {{
-      const mins = Math.max(1, Math.round(sec / 60));
-      if (mins < 60) return `${{mins}} នាទី`;
-      const h = Math.floor(mins / 60);
-      const m = mins % 60;
-      return `${{h}} ម៉ ${{m}} នាទី`;
-    }}
-
-    // បង្កើតសញ្ញាព្រួញទីតាំងផ្ទាល់ខ្លួន (ព្រួញចង្អុលទៅលើ 0deg = ខាងជើង)
-    const userArrowIcon = L.divIcon({{
-      className: "",
-      iconSize: [44, 44],
-      iconAnchor: [22, 22],
-      html: `
-        <div class="user-arrow-wrap">
-          <div class="user-arrow-disc">
-            <div class="user-arrow-rotator" id="userArrowRotator" style="transform: rotate(0deg);">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="#2563EB" xmlns="http://www.w3.org/2000/svg">
-                <path d="M12 2L20 20L12 15.5L4 20L12 2Z"/>
-              </svg>
-            </div>
-          </div>
-        </div>
-      `
-    }});
-
-    function updateUserArrowRotation() {{
-      const rotator = document.getElementById("userArrowRotator");
-      if (!rotator || !userPos) return;
-      let angle = 0;
-      if (typeof userPos.heading === "number" && !Number.isNaN(userPos.heading)) {{
-        angle = userPos.heading;
-      }} else if (activeDirectionTarget) {{
-        angle = bearingDeg(userPos.lat, userPos.lon, activeDirectionTarget.lat, activeDirectionTarget.lon);
+    function rebuildDropdown() {{
+      const sel = document.getElementById("pinSeqSelect");
+      sel.innerHTML = "";
+      if (points.length === 0) {{
+        const opt = document.createElement("option");
+        opt.value = "-1";
+        opt.textContent = "មិនមាន Pin";
+        sel.appendChild(opt);
+        return;
       }}
-      rotator.style.transform = `rotate(${{angle}}deg)`;
+      points.forEach((pt, idx) => {{
+        const isLast = idx === points.length - 1;
+        const fare = extractFare(pt.note);
+        const farePart = fare !== null ? ` | 💵 ${{fare}}៛` : "";
+        const lastPart = isLast ? " [ចុងក្រោយ]" : "";
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = `លំដាប់ #${{idx + 1}}/${{points.length}} |${{farePart}}${{lastPart}} | ${{pt.timestamp || "-"}}`;
+        sel.appendChild(opt);
+      }});
+      if (selectedIdx < 0 || selectedIdx >= points.length) {{
+        selectedIdx = points.length - 1;
+      }}
+      sel.value = String(selectedIdx);
     }}
 
-    function syncUserLocationMarker(accuracyMeters = null) {{
-      if (!userPos) return;
-      const latLng = [userPos.lat, userPos.lon];
+    function renderDetail() {{
+      document.getElementById("remCount").textContent = String(points.length);
+      document.getElementById("dbRemCount").textContent = String(points.length);
+      document.getElementById("btnDeletePin").disabled = points.length === 0;
 
-      if (!userMarker) {{
-        userMarker = L.marker(latLng, {{
-          icon: userArrowIcon,
-          zIndexOffset: 1000,
-          interactive: false
+      const box = document.getElementById("pinDetailBox");
+      const gLink = document.getElementById("googleMapsLink");
+
+      if (points.length === 0 || !points[selectedIdx]) {{
+        box.innerHTML = `<div>មិនមាន Pin ដែលត្រូវបង្ហាញទេ។</div>`;
+        gLink.href = "#";
+        return;
+      }}
+
+      const pt = points[selectedIdx];
+      let cumFare = 0;
+      for (let i = 0; i <= selectedIdx; i++) {{
+        const f = extractFare(points[i].note);
+        if (f !== null) cumFare += f;
+      }}
+
+      const noteRaw = String(pt.note || "").trim();
+      const fareVal = extractFare(noteRaw);
+      const noteBadge = noteRaw
+        ? `<div class="note-pill">💵 Note: ${{escapeHtml(noteRaw)}}${{fareVal !== null ? ` (${{fareVal.toLocaleString()}}៛)` : ""}}</div>`
+        : `<div>Note៖ មិនទាន់កំណត់</div>`;
+
+      const distFromMe = myLatLng
+        ? `${{Math.round(distanceMeters(myLatLng[0], myLatLng[1], pt.lat, pt.lon))}} m`
+        : "0 m";
+
+      box.innerHTML =
+        `<div>លំដាប់ Pin៖ #${{selectedIdx + 1}} / ${{points.length}} (នៅសល់៖ ${{points.length}} Pin)</div>` +
+        noteBadge +
+        `<div>បូកដល់ Pin #${{selectedIdx + 1}}៖ ${{cumFare.toLocaleString()}}៛</div>` +
+        `<div>ម៉ោង៖ ${{escapeHtml(pt.timestamp || "-")}}</div>` +
+        `<div>កូអរដោនេ៖ ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}</div>` +
+        `<div>ចម្ងាយពីអ្នក៖ ${{distFromMe}}</div>`;
+
+      gLink.href = `https://www.google.com/maps/dir/?api=1&destination=${{pt.lat}},${{pt.lon}}`;
+    }}
+
+    function renderMap() {{
+      markerLayers.forEach((m) => map.removeLayer(m));
+      markerLayers = [];
+      if (routeLine) {{
+        map.removeLayer(routeLine);
+        routeLine = null;
+      }}
+
+      rebuildDropdown();
+      renderDetail();
+
+      const latLngs = [];
+      points.forEach((pt, idx) => {{
+        const ll = [pt.lat, pt.lon];
+        latLngs.push(ll);
+        const isFirst = idx === 0;
+        const isLast = idx === points.length - 1;
+        const isSel = idx === selectedIdx;
+        const color = getPinColor(pt.timestamp, isFirst, isLast);
+
+        const m = L.circleMarker(ll, {{
+          radius: isSel ? 9 : 7,
+          color: isSel ? "#2563eb" : "#1e293b",
+          weight: isSel ? 3 : 1.5,
+          fillColor: color,
+          fillOpacity: 0.95
         }}).addTo(map);
-      }} else {{
-        userMarker.setLatLng(latLng);
-      }}
 
-      if (typeof accuracyMeters === "number" && accuracyMeters > 0) {{
-        if (!userAccuracyCircle) {{
-          userAccuracyCircle = L.circle(latLng, {{
-            radius: Math.min(accuracyMeters, 200),
-            color: "#2563EB",
-            weight: 1,
-            fillColor: "#3B82F6",
-            fillOpacity: 0.12,
-            interactive: false
-          }}).addTo(map);
-        }} else {{
-          userAccuracyCircle.setLatLng(latLng);
-          userAccuracyCircle.setRadius(Math.min(accuracyMeters, 200));
-        }}
-      }}
-
-      updateUserArrowRotation();
-
-      if (followUserLocation) {{
-        map.panTo(latLng, {{ animate: true }});
-      }}
-    }}
-
-    async function drawDirectionsToPin(targetPoint) {{
-      activeDirectionTarget = targetPoint;
-      directionLayer.clearLayers();
-      const summaryEl = document.getElementById("dirSummary");
-      const gmapsLink = document.getElementById("gmapsLink");
-
-      if (gmapsLink) {{
-        if (userPos) {{
-          gmapsLink.href = `https://www.google.com/maps/dir/?api=1&origin=${{userPos.lat}},${{userPos.lon}}&destination=${{targetPoint.lat}},${{targetPoint.lon}}&travelmode=driving`;
-        }} else {{
-          gmapsLink.href = `https://www.google.com/maps/dir/?api=1&destination=${{targetPoint.lat}},${{targetPoint.lon}}&travelmode=driving`;
-        }}
-      }}
-
-      if (!userPos) {{
-        if (summaryEl) {{
-          summaryEl.textContent = "កំពុងរង់ចាំទីតាំង GPS របស់អ្នក... សូមអនុញ្ញាត Location ក្នុង browser ឬចុច 📍។";
-        }}
-        return;
-      }}
-
-      updateUserArrowRotation();
-
-      if (summaryEl) {{
-        summaryEl.textContent = "កំពុងគណនាផ្លូវទៅកាន់ Pin...";
-      }}
-
-      try {{
-        const url = `https://router.project-osrm.org/route/v1/driving/${{userPos.lon}},${{userPos.lat}};${{targetPoint.lon}},${{targetPoint.lat}}?overview=full&geometries=geojson`;
-        const resp = await fetch(url);
-        if (!resp.ok) throw new Error("OSRM error");
-        const data = await resp.json();
-        const route = data?.routes?.[0];
-        if (!route?.geometry?.coordinates?.length) throw new Error("No route");
-
-        const latLngs = route.geometry.coordinates.map(([lon, lat]) => [lat, lon]);
-        L.polyline(latLngs, {{
-          color: "#0F766E",
-          weight: 5,
-          opacity: 0.88
-        }}).addTo(directionLayer);
-
-        const distKm = (route.distance || 0) / 1000;
-        const durSec = route.duration || ((distKm / 30) * 3600);
-        if (summaryEl) {{
-          summaryEl.textContent = `ទៅ Pin #${{targetPoint.id ?? ""}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(durSec)}}`;
-        }}
-
-        const bounds = L.latLngBounds([[userPos.lat, userPos.lon], [targetPoint.lat, targetPoint.lon], ...latLngs]);
-        map.fitBounds(bounds.pad(0.15), {{ maxZoom: 17 }});
-      }} catch (_) {{
-        // Fallback បន្ទាត់ត្រង់បើគ្មានអ៊ីនធឺណិត ឬ OSRM មិនឆ្លើយតប
-        const latLngs = [
-          [userPos.lat, userPos.lon],
-          [targetPoint.lat, targetPoint.lon]
-        ];
-        L.polyline(latLngs, {{
-          color: "#2563EB",
-          weight: 4,
-          opacity: 0.85,
-          dashArray: "8 6"
-        }}).addTo(directionLayer);
-
-        const distKm = haversineKm(userPos.lat, userPos.lon, targetPoint.lat, targetPoint.lon);
-        const estSec = (distKm / 28) * 3600;
-        if (summaryEl) {{
-          summaryEl.textContent = `បន្ទាត់ផ្ទាល់ទៅ Pin #${{targetPoint.id ?? ""}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(estSec)}}`;
-        }}
-      }}
-    }}
-
-    function clearDirections() {{
-      activeDirectionTarget = null;
-      directionLayer.clearLayers();
-      const summaryEl = document.getElementById("dirSummary");
-      if (summaryEl) {{
-        summaryEl.textContent = "ជ្រើស Pin មួយ រួចចុច «Directions» ដើម្បីមើលផ្លូវពីទីតាំងអ្នក។";
-      }}
-      updateUserArrowRotation();
-    }}
-
-    function startGeolocationTracking() {{
-      if (!("geolocation" in navigator)) {{
-        const note = document.getElementById("statusNote");
-        if (note) note.textContent = "Browser នេះមិនគាំទ្រ Geolocation ទេ។";
-        return;
-      }}
-
-      navigator.geolocation.watchPosition(
-        (pos) => {{
-          userPos = {{
-            lat: pos.coords.latitude,
-            lon: pos.coords.longitude,
-            heading: pos.coords.heading
-          }};
-          syncUserLocationMarker(pos.coords.accuracy);
-          if (activeDirectionTarget) {{
-            drawDirectionsToPin(activeDirectionTarget);
-          }}
-        }},
-        () => {{}},
-        {{
-          enableHighAccuracy: true,
-          maximumAge: 3000,
-          timeout: 15000
-        }}
-      );
-
-      if (window.DeviceOrientationEvent) {{
-        window.addEventListener("deviceorientationabsolute", (e) => {{
-          if (!userPos) return;
-          if (typeof e.webkitCompassHeading === "number") {{
-            userPos.heading = e.webkitCompassHeading;
-          }} else if (typeof e.alpha === "number") {{
-            userPos.heading = (360 - e.alpha) % 360;
-          }}
-          updateUserArrowRotation();
+        m.on("click", () => {{
+          selectedIdx = idx;
+          renderMap();
         }});
-        window.addEventListener("deviceorientation", (e) => {{
-          if (!userPos || (typeof userPos.heading === "number" && !Number.isNaN(userPos.heading))) return;
-          if (typeof e.webkitCompassHeading === "number") {{
-            userPos.heading = e.webkitCompassHeading;
-            updateUserArrowRotation();
-          }}
-        }});
-      }}
-    }}
-
-    function getUnhiddenItems() {{
-      return indexedPoints.filter(item => !hiddenPinKeys.has(item.key));
-    }}
-
-    function getVisibleItems() {{
-      const selectedDate = document.getElementById("dateFilter")?.value || "ALL";
-      return getUnhiddenItems().filter(item => {{
-        if (selectedDate !== "ALL" && item.point.date !== selectedDate) return false;
-        return true;
+        markerLayers.push(m);
       }});
-    }}
 
-    function refreshDateOptions() {{
-      const selectEl = document.getElementById("dateFilter");
-      if (!selectEl) return;
-      const prevValue = selectEl.value;
-      const unhidden = getUnhiddenItems();
-
-      const dateCounts = new Map();
-      for (const item of unhidden) {{
-        if (item.point.date) {{
-          dateCounts.set(item.point.date, (dateCounts.get(item.point.date) || 0) + 1);
-        }}
-      }}
-      const uniqueDates = [...dateCounts.keys()].sort().reverse();
-
-      selectEl.innerHTML = [
-        `<option value="ALL">ថ្ងៃទាំងអស់ (${{unhidden.length}})</option>`,
-        ...uniqueDates.map(d => `<option value="${{escapeHtml(d)}}">${{escapeHtml(d)}} (${{dateCounts.get(d)}})</option>`)
-      ].join("");
-
-      if ([...selectEl.options].some(opt => opt.value === prevValue)) {{
-        selectEl.value = prevValue;
-      }} else {{
-        selectEl.value = "ALL";
-      }}
-    }}
-
-    function updateSettingsDrawer(visibleItems) {{
-      const pinSelect = document.getElementById("pinSelect");
-      const pinMeta = document.getElementById("pinMeta");
-      const deleteBtn = document.getElementById("deletePinBtn");
-      const dirBtn = document.getElementById("startDirBtn");
-      const gmapsLink = document.getElementById("gmapsLink");
-      const countBadge = document.getElementById("pinCountBadge");
-      const statusNote = document.getElementById("statusNote");
-
-      if (!pinSelect || !pinMeta || !deleteBtn || !countBadge) return;
-
-      countBadge.textContent = `បង្ហាញ ${{visibleItems.length}} Pin`;
-
-      if (visibleItems.length === 0) {{
-        pinSelect.innerHTML = `<option value="">-- គ្មាន Pin សម្រាប់ជ្រើស --</option>`;
-        pinMeta.textContent = "មិនមាន Pin ណាមួយកំពុងបង្ហាញលើផែនទីទេ។";
-        deleteBtn.disabled = true;
-        if (dirBtn) dirBtn.disabled = true;
-        if (statusNote) {{
-          statusNote.textContent = `លាក់ក្នុង browser: ${{hiddenPinKeys.size}} Pin (ទិន្នន័យក្នុង DB នៅដដែល)`;
-        }}
-        return;
-      }}
-
-      if (!selectedPinKey || !visibleItems.some(item => item.key === selectedPinKey)) {{
-        selectedPinKey = visibleItems[visibleItems.length - 1].key;
-      }}
-
-      pinSelect.innerHTML = visibleItems
-        .slice()
-        .reverse()
-        .map(item => {{
-          const idLabel = item.point.id ?? `#${{item.index + 1}}`;
-          const tsLabel = item.point.timestamp || "គ្មានម៉ោង";
-          return `<option value="${{escapeHtml(item.key)}}">Pin ID: ${{escapeHtml(idLabel)}} | ${{escapeHtml(tsLabel)}}</option>`;
-        }})
-        .join("");
-
-      pinSelect.value = selectedPinKey;
-      deleteBtn.disabled = false;
-      if (dirBtn) dirBtn.disabled = false;
-
-      const currentItem = visibleItems.find(item => item.key === selectedPinKey) || visibleItems[visibleItems.length - 1];
-      const pt = currentItem.point;
-
-      const distText = userPos
-        ? `<br/><strong>ចម្ងាយពីអ្នក៖</strong> ${{formatDistance(haversineKm(userPos.lat, userPos.lon, pt.lat, pt.lon))}}`
-        : "";
-
-      pinMeta.innerHTML = `
-        <strong>ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}} | <strong>User:</strong> ${{escapeHtml(pt.user_id ?? "N/A")}}<br/>
-        <strong>ម៉ោង:</strong> ${{escapeHtml(pt.timestamp || "N/A")}}<br/>
-        <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}${{distText}}
-      `;
-
-      if (gmapsLink) {{
-        gmapsLink.href = userPos
-          ? `https://www.google.com/maps/dir/?api=1&origin=${{userPos.lat}},${{userPos.lon}}&destination=${{pt.lat}},${{pt.lon}}&travelmode=driving`
-          : `https://www.google.com/maps/dir/?api=1&destination=${{pt.lat}},${{pt.lon}}&travelmode=driving`;
-      }}
-
-      if (statusNote) {{
-        statusNote.textContent = `លាក់ក្នុង browser: ${{hiddenPinKeys.size}} Pin (ទិន្នន័យក្នុង DB នៅដដែល)`;
-      }}
-    }}
-
-    function renderMarkers() {{
-      routeLayer.clearLayers();
-      markersLayer.clearLayers();
-      const visibleItems = getVisibleItems();
-
-      if (showRouteLine && visibleItems.length >= 2) {{
-        const latLngs = visibleItems.map(item => [item.point.lat, item.point.lon]);
-        L.polyline(latLngs, {{
-          color: "#2563EB",
+      if (latLngs.length > 1) {{
+        routeLine = L.polyline(latLngs, {{
+          color: "#2563eb",
           weight: 3,
-          opacity: 0.72,
-          dashArray: "6 6"
-        }}).addTo(routeLayer);
+          opacity: 0.8
+        }}).addTo(map);
       }}
-
-      visibleItems.forEach((item, idx) => {{
-        const p = item.point;
-        const isLatest = idx === visibleItems.length - 1;
-        const isSelected = item.key === selectedPinKey;
-
-        const marker = L.circleMarker([p.lat, p.lon], {{
-          radius: isLatest ? 9 : (isSelected ? 8 : 6),
-          color: isSelected ? "#2563EB" : (isLatest ? "#DC2626" : "#111827"),
-          weight: (isLatest || isSelected) ? 3 : 1.5,
-          fillColor: p.hex,
-          fillOpacity: 0.92
-        }});
-
-        marker.bindPopup(
-          `<div>
-            <strong>${{escapeHtml(p.emoji)}} ${{escapeHtml(p.label)}}</strong><br/>
-            ID Pin៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>
-            ម៉ោង៖ ${{escapeHtml(p.timestamp || "N/A")}}<br/>
-            ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}<br/>
-            ចំណុចទី៖ #${{idx + 1}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
-          </div>`
-        );
-
-        marker.on("click", () => {{
-          selectedPinKey = item.key;
-          updateSettingsDrawer(visibleItems);
-        }});
-
-        marker.addTo(markersLayer);
-      }});
-
-      updateSettingsDrawer(visibleItems);
     }}
 
-    const topControl = L.control({{ position: "topright" }});
-    topControl.onAdd = function () {{
-      const wrapper = L.DomUtil.create("div", "");
-      L.DomEvent.disableClickPropagation(wrapper);
-
-      wrapper.innerHTML = `
-        <div class="top-controls">
-          <button type="button" class="fit-btn" id="myLocBtn" title="ស្វែងរក និងតាមដានទីតាំងបច្ចុប្បន្នរបស់អ្នក">➤ ទីតាំងខ្ញុំ</button>
-          <button type="button" class="fit-btn" id="fitBoundsBtn" title="ពង្រីក/បង្រួមឱ្យឃើញ Pin ដែលបង្ហាញទាំងអស់">🎯 ផ្គូផ្គងផែនទី</button>
-          <button type="button" class="setting-btn" id="toggleSettingBtn">⚙️ កំណត់</button>
-        </div>
-        <div class="settings-drawer" id="settingsDrawer">
-          <div class="drawer-header">
-            <span>⚙️ កំណត់ & លាក់ Pin</span>
-            <span class="pin-badge" id="pinCountBadge">បង្ហាញ 0 Pin</span>
-          </div>
-          <div class="drawer-row">
-            <label for="dateFilter">ត្រងតាមថ្ងៃ</label>
-            <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (${{indexedPoints.length}})</option></select>
-          </div>
-          <label class="checkbox-row">
-            <input type="checkbox" id="toggleRouteCheckbox" checked />
-            <span>បង្ហាញបន្ទាត់ផ្លូវ (Route Line)</span>
-          </label>
-          <div class="drawer-row">
-            <label for="pinSelect">ជ្រើស Pin</label>
-            <select id="pinSelect"></select>
-          </div>
-          <div class="pin-meta" id="pinMeta">កំពុងផ្ទុកទិន្នន័យ Pin...</div>
-          <div class="dir-box">
-            <div class="dir-summary" id="dirSummary">ជ្រើស Pin មួយ រួចចុច «Directions» ដើម្បីមើលផ្លូវពីទីតាំងអ្នក។</div>
-            <div class="dir-actions">
-              <button type="button" class="btn-dir" id="startDirBtn">🧭 Directions</button>
-              <a class="btn-gmaps" id="gmapsLink" href="https://www.google.com/maps" target="_blank" rel="noopener noreferrer">Google Maps</a>
-              <button type="button" class="btn-clear-dir" id="clearDirBtn" title="លុបបន្ទាត់ Directions">✕</button>
-            </div>
-          </div>
-          <div class="card-actions">
-            <button type="button" class="btn-delete" id="deletePinBtn">🗑️ លាក់ Pin</button>
-            <button type="button" class="btn-secondary" id="restorePinsBtn" title="បង្ហាញ Pin ដែលបានលាក់មកវិញ">↩️ យកមកវិញ</button>
-            <button type="button" class="btn-secondary" id="exportJsonBtn" title="ទាញយកទិន្នន័យ Pin ដែលកំពុងបង្ហាញ">💾 JSON</button>
-          </div>
-          <div class="status-note" id="statusNote"></div>
-        </div>
-      `;
-
-      wrapper.querySelector("#myLocBtn").addEventListener("click", (e) => {{
-        if (!("geolocation" in navigator)) return;
-        followUserLocation = !followUserLocation;
-        e.currentTarget.classList.toggle("active", followUserLocation);
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {{
-            userPos = {{
-              lat: pos.coords.latitude,
-              lon: pos.coords.longitude,
-              heading: pos.coords.heading
-            }};
-            syncUserLocationMarker(pos.coords.accuracy);
-            map.setView([userPos.lat, userPos.lon], 16);
-            updateSettingsDrawer(getVisibleItems());
-            if (activeDirectionTarget) {{
-              drawDirectionsToPin(activeDirectionTarget);
-            }}
-          }},
-          () => {{}},
-          {{ enableHighAccuracy: true, timeout: 10000 }}
-        );
-      }});
-
-      wrapper.querySelector("#fitBoundsBtn").addEventListener("click", () => {{
-        followUserLocation = false;
-        wrapper.querySelector("#myLocBtn")?.classList.remove("active");
-        const visibleItems = getVisibleItems();
-        if (visibleItems.length === 0) return;
-        const bounds = L.latLngBounds(visibleItems.map(item => [item.point.lat, item.point.lon]));
-        map.fitBounds(bounds.pad(0.12), {{ maxZoom: 17 }});
-      }});
-
-      wrapper.querySelector("#toggleSettingBtn").addEventListener("click", () => {{
-        const drawer = wrapper.querySelector("#settingsDrawer");
-        drawer.classList.toggle("open");
-      }});
-
-      wrapper.querySelector("#toggleRouteCheckbox").addEventListener("change", (e) => {{
-        showRouteLine = Boolean(e.target.checked);
-        renderMarkers();
-      }});
-
-      wrapper.querySelector("#dateFilter").addEventListener("change", () => {{
-        renderMarkers();
-        const visibleItems = getVisibleItems();
-        if (visibleItems.length > 0) {{
-          const last = visibleItems[visibleItems.length - 1].point;
-          map.setView([last.lat, last.lon], 15);
-        }}
-      }});
-
-      wrapper.querySelector("#pinSelect").addEventListener("change", (e) => {{
-        selectedPinKey = e.target.value;
-        renderMarkers();
-        const visibleItems = getVisibleItems();
-        const chosen = visibleItems.find(item => item.key === selectedPinKey);
-        if (chosen) {{
-          map.setView([chosen.point.lat, chosen.point.lon], 16);
-          if (activeDirectionTarget) {{
-            drawDirectionsToPin(chosen.point);
-          }}
-        }}
-      }});
-
-      wrapper.querySelector("#startDirBtn").addEventListener("click", () => {{
-        const visibleItems = getVisibleItems();
-        const chosen = visibleItems.find(item => item.key === selectedPinKey) || visibleItems[visibleItems.length - 1];
-        if (chosen) {{
-          drawDirectionsToPin(chosen.point);
-        }}
-      }});
-
-      wrapper.querySelector("#clearDirBtn").addEventListener("click", () => {{
-        clearDirections();
-      }});
-
-      wrapper.querySelector("#deletePinBtn").addEventListener("click", () => {{
-        if (!selectedPinKey) return;
-        hiddenPinKeys.add(selectedPinKey);
-        saveHiddenSet(hiddenPinKeys);
-        selectedPinKey = null;
-        refreshDateOptions();
-        renderMarkers();
-      }});
-
-      wrapper.querySelector("#restorePinsBtn").addEventListener("click", () => {{
-        hiddenPinKeys.clear();
-        saveHiddenSet(hiddenPinKeys);
-        selectedPinKey = null;
-        refreshDateOptions();
-        renderMarkers();
-      }});
-
-      wrapper.querySelector("#exportJsonBtn").addEventListener("click", () => {{
-        const remainingPoints = getUnhiddenItems().map(item => item.point);
-        const blob = new Blob([JSON.stringify(remainingPoints, null, 2)], {{ type: "application/json" }});
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = "remaining_pins.json";
-        a.click();
-        URL.revokeObjectURL(url);
-      }});
-
-      return wrapper;
-    }};
-    topControl.addTo(map);
-
-    map.on("dragstart", () => {{
-      if (followUserLocation) {{
-        followUserLocation = false;
-        document.getElementById("myLocBtn")?.classList.remove("active");
+    function onPinSeqChange() {{
+      const val = parseInt(document.getElementById("pinSeqSelect").value, 10);
+      if (!Number.isNaN(val) && val >= 0 && val < points.length) {{
+        selectedIdx = val;
+        map.setView([points[val].lat, points[val].lon], Math.max(map.getZoom(), 15));
+        renderMap();
       }}
-    }});
+    }}
 
-    refreshDateOptions();
-    renderMarkers();
-    startGeolocationTracking();
+    function clearSelection() {{
+      selectedIdx = -1;
+      renderDetail();
+      renderMap();
+    }}
 
-    const legend = L.control({{ position: "bottomright" }});
-    legend.onAdd = function () {{
-      const div = L.DomUtil.create("div", "legend");
-      div.innerHTML = `
-        <div class="legend-title">ពន្យល់ពណ៌តាមពេលវេលា (UTC+7)</div>
-        <div class="legend-item"><span class="swatch" style="background:#FFFFFF;"></span>⚪ 6:00 AM – 11:59 AM</div>
-        <div class="legend-item"><span class="swatch" style="background:#FFD54F;"></span>🟡 12:00 PM – 3:59 PM</div>
-        <div class="legend-item"><span class="swatch" style="background:#9E9E9E;"></span>🩶 4:00 PM – 5:59 PM</div>
-        <div class="legend-item"><span class="swatch" style="background:#121212;"></span>⚫ 6:00 PM – 5:59 AM</div>
-      `;
-      return div;
-    }};
-    legend.addTo(map);
+    function openDirections() {{
+      if (points.length === 0 || !points[selectedIdx]) {{
+        showToast("សូមជ្រើសរើស Pin មួយជាមុនសិន");
+        return;
+      }}
+      const pt = points[selectedIdx];
+      const url = myLatLng
+        ? `https://www.google.com/maps/dir/?api=1&origin=${{myLatLng[0]}},${{myLatLng[1]}}&destination=${{pt.lat}},${{pt.lon}}`
+        : `https://www.google.com/maps/dir/?api=1&destination=${{pt.lat}},${{pt.lon}}`;
+      window.open(url, "_blank", "noopener");
+    }}
+
+    function reloadPins() {{
+      window.location.reload();
+    }}
+
+    function exportJson() {{
+      const blob = new Blob([JSON.stringify(points, null, 2)], {{ type: "application/json" }});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `pins_user_${{TARGET_USER_ID || "all"}}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast("បានទាញយក JSON");
+    }}
+
+    async function deleteSelectedPin() {{
+      if (points.length === 0 || !points[selectedIdx]) return;
+      const pt = points[selectedIdx];
+      const resp = await fetch("/api/delete-pin", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          user_id: TARGET_USER_ID,
+          mode: MAP_MODE,
+          pin_id: pt.id,
+          lat: pt.lat,
+          lon: pt.lon,
+          timestamp: pt.timestamp
+        }})
+      }});
+      const data = await resp.json();
+      if (resp.ok && data.ok) {{
+        points.splice(selectedIdx, 1);
+        selectedIdx = Math.max(0, points.length - 1);
+        renderMap();
+        showToast(data.message || "បានលុប Pin");
+      }} else {{
+        showToast(data.message || "មិនអាចលុប Pin បានទេ");
+      }}
+    }}
+
+    async function clearAllPins() {{
+      if (points.length === 0) return;
+      if (!window.confirm("តើអ្នកចង់លុប Pin ទាំងអស់របស់ User (ពី DB) មែនទេ?")) return;
+      const resp = await fetch("/api/clear-pins", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          user_id: TARGET_USER_ID,
+          mode: MAP_MODE
+        }})
+      }});
+      const data = await resp.json();
+      if (resp.ok && data.ok) {{
+        points = [];
+        selectedIdx = 0;
+        renderMap();
+        showToast(data.message || "បានលុប Pin ទាំងអស់");
+      }}
+    }}
+
+    renderMap();
   </script>
 </body>
 </html>
@@ -1152,88 +757,41 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
 
 def build_map(
-    user_id: int | None = DEFAULT_USER_ID,
+    user_id: int | None = None,
     db_path: Path | str = DEFAULT_DB_PATH,
     output_path: Path | str | None = None,
-    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+    output_dir: Path | str = DEFAULT_MAPS_DIR,
 ) -> Path:
-    """បង្កើតឯកសារ HTML ផែនទីដោយប្រើ Atomic Write ដើម្បីកុំឱ្យឯកសារខូចពេលកំពុងសរសេរ។"""
     db_file = Path(db_path)
-    out_dir = Path(output_dir)
+    maps_dir = Path(output_dir)
+    maps_dir.mkdir(parents=True, exist_ok=True)
 
-    if output_path is None:
-        filename = f"map_{user_id}.html" if user_id is not None else "map.html"
-        out_file = out_dir / filename
+    if output_path is not None:
+        out_file = Path(output_path)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+    elif user_id is not None:
+        out_file = maps_dir / f"map_{user_id}.html"
     else:
-        custom_path = Path(output_path)
-        out_file = custom_path if custom_path.is_absolute() else out_dir / custom_path
+        out_file = maps_dir / "map_all.html"
 
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-
-    points = fetch_locations(db_file, user_id=user_id)
-    html_content = render_html(points, user_id=user_id)
-
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        prefix=".tmp_map_", suffix=".html", dir=str(out_file.parent)
+    points = _load_locations_from_db(user_id=user_id, db_path=db_file)
+    is_draft_preview = (
+        user_id is not None and int(user_id) >= DRAFT_TEMP_USER_BASE
     )
-    try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_file:
-            tmp_file.write(html_content)
-        os.replace(tmp_name, out_file)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.remove(tmp_name)
-        raise
+    real_user_id = (
+        int(user_id) - DRAFT_TEMP_USER_BASE if is_draft_preview and user_id is not None else None
+    )
 
+    html_content = _render_map_html(
+        points=points,
+        user_id=user_id,
+        is_draft_preview=is_draft_preview,
+        real_user_id=real_user_id,
+    )
+    out_file.write_text(html_content, encoding="utf-8")
     return out_file
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Export rider location history to Leaflet HTML map."
-    )
-    parser.add_argument(
-        "--user-id",
-        type=int,
-        default=DEFAULT_USER_ID,
-        help="Rider user_id (ប្រើ --all-users ដើម្បីយកទាំងអស់)",
-    )
-    parser.add_argument(
-        "--all-users",
-        action="store_true",
-        help="ទាញទិន្នន័យគ្រប់ user_id ទាំងអស់",
-    )
-    parser.add_argument(
-        "--db",
-        type=Path,
-        default=DEFAULT_DB_PATH,
-        help="ផ្លូវទៅកាន់ឯកសារ SQLite DB",
-    )
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help="Folder រក្សាទុកឯកសារ HTML",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        default=None,
-        help="ឈ្មោះឯកសារ HTML ទិន្នផល",
-    )
-    return parser.parse_args()
-
-
 if __name__ == "__main__":
-    args = parse_args()
-    target_user = None if args.all_users else args.user_id
-    generated = build_map(
-        user_id=target_user,
-        db_path=args.db,
-        output_path=args.out,
-        output_dir=args.out_dir,
-    )
-    print(f"បានបង្កើតផែនទីដោយជោគជ័យ៖ {generated}")
-```[cite: 4]
-
-**របៀបផ្ទៀងផ្ទាត់ (Verification):** រក្សាទុកកូដនេះជា `export_map.py` នៅក្នុង folder ដូចគ្នានឹង `bot.py` រួចសាកល្បងលុប Pin ដោយប្រើ `/deletepin <pin_id>` ហើយបើក `map_<user_id>.html` ដើម្បីផ្ទៀងផ្ទាត់ថា Pin ដែលលុបហើយមិនបង្ហាញឡើងវិញ[cite: 4]។
+    out = build_map(user_id=None, db_path=DEFAULT_DB_PATH, output_dir=DEFAULT_MAPS_DIR)
+    print(f"Generated map: {out}")
