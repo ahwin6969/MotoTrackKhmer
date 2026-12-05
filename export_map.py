@@ -534,8 +534,13 @@ def _render_map_html(
       }} else if (Array.isArray(pts) && pts.length > 0 && pts[0].user_id) {{
         uid = Number(pts[0].user_id);
       }} else {{
-        const m = window.location.pathname.match(/map_(?:preview_)?(\d+)\.html$/);
-        if (m) uid = parseInt(m[1], 10);
+        const q = new URLSearchParams(window.location.search).get("user_id");
+        if (q && /^\d+$/.test(q)) {{
+          uid = parseInt(q, 10);
+        }} else {{
+          const m = window.location.pathname.match(/(?:map_(?:preview_)?|\/map\/)(\d+)(?:\.html)?$/);
+          if (m) uid = parseInt(m[1], 10);
+        }}
       }}
       if (uid >= {DRAFT_TEMP_USER_BASE}) {{
         uid = uid - {DRAFT_TEMP_USER_BASE};
@@ -546,20 +551,60 @@ def _render_map_html(
     const INITIAL_POINTS = {points_json};
     const TARGET_USER_ID = resolveInitialUserId({int(effective_target_uid)}, INITIAL_POINTS);
     const MAP_MODE = "live";
-    const DELETED_STORAGE_KEY = `mototrack_deleted_pins_${{TARGET_USER_ID || "all"}}`;
-    const CLEARED_ALL_KEY = `mototrack_cleared_all_${{TARGET_USER_ID || "all"}}`;
+    const DELETED_STORAGE_KEY = `mototrack_deleted_pins_v3_${{TARGET_USER_ID || "all"}}`;
+    const CLEARED_ALL_KEY = `mototrack_cleared_all_v3_${{TARGET_USER_ID || "all"}}`;
 
-    function getPinSignature(pt) {{
-      const idPart = pt && pt.id !== null && pt.id !== undefined ? `id:${{pt.id}}` : "";
-      const latPart = pt && typeof pt.lat === "number" ? pt.lat.toFixed(6) : String(pt.lat || "");
-      const lonPart = pt && typeof pt.lon === "number" ? pt.lon.toFixed(6) : String(pt.lon || "");
-      const tsPart = String(pt && pt.timestamp ? pt.timestamp : "").trim();
-      return `${{idPart}}|${{latPart}},${{lonPart}}|${{tsPart}}`;
+    function getPinSignatures(pt) {{
+      const latPart = pt && typeof pt.lat === "number" ? pt.lat.toFixed(6) : String((pt && pt.lat) || "");
+      const lonPart = pt && typeof pt.lon === "number" ? pt.lon.toFixed(6) : String((pt && pt.lon) || "");
+      const tsPart = String((pt && pt.timestamp) || "").trim();
+      const notePart = String((pt && pt.note) || "").trim();
+      const idPart = pt && pt.id !== null && pt.id !== undefined ? String(pt.id) : "";
+
+      const sigs = [];
+      if (idPart) sigs.push(`id:${{idPart}}`);
+      if (latPart || lonPart || tsPart) {{
+        sigs.push(`coord_ts:${{latPart}},${{lonPart}}|${{tsPart}}`);
+      }}
+      if (latPart || lonPart || notePart) {{
+        sigs.push(`coord_note:${{latPart}},${{lonPart}}|${{notePart}}`);
+      }}
+      return sigs;
+    }}
+
+    function readStorageItem(key) {{
+      try {{
+        return localStorage.getItem(key) || sessionStorage.getItem(key);
+      }} catch (_) {{
+        try {{
+          return sessionStorage.getItem(key);
+        }} catch (__) {{
+          return null;
+        }}
+      }}
+    }}
+
+    function writeStorageItem(key, value) {{
+      try {{
+        localStorage.setItem(key, value);
+      }} catch (_) {{}}
+      try {{
+        sessionStorage.setItem(key, value);
+      }} catch (_) {{}}
+    }}
+
+    function removeStorageItem(key) {{
+      try {{
+        localStorage.removeItem(key);
+      }} catch (_) {{}}
+      try {{
+        sessionStorage.removeItem(key);
+      }} catch (_) {{}}
     }}
 
     function loadDeletedPinSet() {{
       try {{
-        const raw = sessionStorage.getItem(DELETED_STORAGE_KEY);
+        const raw = readStorageItem(DELETED_STORAGE_KEY);
         const arr = raw ? JSON.parse(raw) : [];
         return new Set(Array.isArray(arr) ? arr : []);
       }} catch (_) {{
@@ -567,31 +612,28 @@ def _render_map_html(
       }}
     }}
 
-    function saveDeletedPinSig(sig) {{
+    function saveDeletedPinForPoint(pt) {{
       const set = loadDeletedPinSet();
-      set.add(sig);
-      try {{
-        sessionStorage.setItem(DELETED_STORAGE_KEY, JSON.stringify(Array.from(set)));
-      }} catch (_) {{}}
+      getPinSignatures(pt).forEach((s) => set.add(s));
+      writeStorageItem(DELETED_STORAGE_KEY, JSON.stringify(Array.from(set)));
+    }}
+
+    function isPointDeleted(pt, deletedSet) {{
+      const sigs = getPinSignatures(pt);
+      return sigs.some((s) => deletedSet.has(s));
     }}
 
     function isClearedAllActive() {{
-      try {{
-        return sessionStorage.getItem(CLEARED_ALL_KEY) === "1";
-      }} catch (_) {{
-        return false;
-      }}
+      return readStorageItem(CLEARED_ALL_KEY) === "1";
     }}
 
     function setClearedAllActive(val) {{
-      try {{
-        if (val) {{
-          sessionStorage.setItem(CLEARED_ALL_KEY, "1");
-          sessionStorage.removeItem(DELETED_STORAGE_KEY);
-        }} else {{
-          sessionStorage.removeItem(CLEARED_ALL_KEY);
-        }}
-      }} catch (_) {{}}
+      if (val) {{
+        writeStorageItem(CLEARED_ALL_KEY, "1");
+        removeStorageItem(DELETED_STORAGE_KEY);
+      }} else {{
+        removeStorageItem(CLEARED_ALL_KEY);
+      }}
     }}
 
     function filterOutDeletedPins(pts) {{
@@ -600,8 +642,7 @@ def _render_map_html(
       const clearedAll = isClearedAllActive();
       const filtered = [];
       pts.forEach((pt) => {{
-        const sig = getPinSignature(pt);
-        if (deletedSet.has(sig)) return;
+        if (isPointDeleted(pt, deletedSet)) return;
         if (clearedAll && (!pt.id || Number(pt.id) <= 0)) return;
         filtered.push(pt);
       }});
@@ -1276,8 +1317,9 @@ def _render_map_html(
     }}
 
     function removePinFromLocalState(targetPt) {{
-      saveDeletedPinSig(getPinSignature(targetPt));
-      allPoints = allPoints.filter((item) => item !== targetPt);
+      saveDeletedPinForPoint(targetPt);
+      const deletedSet = loadDeletedPinSet();
+      allPoints = allPoints.filter((item) => item !== targetPt && !isPointDeleted(item, deletedSet));
       selectedIdx = Math.max(0, Math.min(selectedIdx, allPoints.length - 1));
       if (allPoints.length === 0) {{
         cancelDirections(true);
