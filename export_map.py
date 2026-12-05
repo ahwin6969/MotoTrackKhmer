@@ -230,7 +230,7 @@ def _render_map_html(
     }}
     .quick-toolbar {{
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(2, 1fr);
       gap: 6px;
       margin-bottom: 8px;
     }}
@@ -239,8 +239,8 @@ def _render_map_html(
       color: #0f172a;
       border: 1px solid #cbd5e1;
       border-radius: 8px;
-      padding: 7px 6px;
-      font-size: 11.5px;
+      padding: 7px 8px;
+      font-size: 12px;
       font-weight: 700;
       cursor: pointer;
       text-align: center;
@@ -249,11 +249,6 @@ def _render_map_html(
       background: #eff6ff;
       color: #1d4ed8;
       border-color: #93c5fd;
-    }}
-    .tool-btn.line-off {{
-      background: #f1f5f9;
-      color: #64748b;
-      border-style: dashed;
     }}
     .field-label {{
       display: block;
@@ -483,7 +478,6 @@ def _render_map_html(
 
     <div class="quick-toolbar">
       <button id="myLocBtn" class="tool-btn" onclick="goToMyLocation()">➤ ទីតាំងខ្ញុំ</button>
-      <button id="lineToggleBtn" class="tool-btn" onclick="toggleLineVisibility()">〰️ បិទ/បើក Line</button>
       <button class="tool-btn" onclick="cycleTileLayer()">🎯 ផ្ទៃផែនទី</button>
     </div>
 
@@ -534,18 +528,24 @@ def _render_map_html(
   ></script>
   <script>
     function resolveInitialUserId(fallbackUid, pts) {{
-      if (fallbackUid && fallbackUid > 0) return fallbackUid;
-      if (Array.isArray(pts) && pts.length > 0 && pts[0].user_id) {{
-        return Number(pts[0].user_id);
+      let uid = 0;
+      if (fallbackUid && fallbackUid > 0) {{
+        uid = Number(fallbackUid);
+      }} else if (Array.isArray(pts) && pts.length > 0 && pts[0].user_id) {{
+        uid = Number(pts[0].user_id);
+      }} else {{
+        const m = window.location.pathname.match(/map_(?:preview_)?(\d+)\.html$/);
+        if (m) uid = parseInt(m[1], 10);
       }}
-      const m = window.location.pathname.match(/map_(?:preview_)?(\d+)\.html$/);
-      return m ? parseInt(m[1], 10) : 0;
+      if (uid >= {DRAFT_TEMP_USER_BASE}) {{
+        uid = uid - {DRAFT_TEMP_USER_BASE};
+      }}
+      return uid;
     }}
 
     const INITIAL_POINTS = {points_json};
     const TARGET_USER_ID = resolveInitialUserId({int(effective_target_uid)}, INITIAL_POINTS);
-    const IS_DRAFT_PREVIEW = TARGET_USER_ID >= {DRAFT_TEMP_USER_BASE};
-    const MAP_MODE = IS_DRAFT_PREVIEW ? "draft" : "live";
+    const MAP_MODE = "live";
     let allPoints = INITIAL_POINTS;
     let selectedDateFilter = "ALL";
     let selectedIdx = Math.max(0, allPoints.length - 1);
@@ -556,7 +556,6 @@ def _render_map_html(
     let markerLayers = [];
     let routeLine = null;
     let directionLine = null;
-    let showLines = true;
     let showDirectionOnMap = false;
     let routeRenderSeq = 0;
     let dirRenderSeq = 0;
@@ -702,14 +701,6 @@ def _render_map_html(
       const btn = document.getElementById("settingsToggleBtn");
       const open = panel.classList.toggle("open");
       btn.classList.toggle("active-dark", open);
-    }}
-
-    function toggleLineVisibility() {{
-      showLines = !showLines;
-      const btn = document.getElementById("lineToggleBtn");
-      btn.classList.toggle("line-off", !showLines);
-      renderMap(false, false);
-      showToast(showLines ? "បានបើកបង្ហាញ Line តាមផ្លូវ" : "បានបិទ Line");
     }}
 
     function cycleTileLayer() {{
@@ -1090,15 +1081,13 @@ def _render_map_html(
 
       if (currentSeq !== dirRenderSeq || !showDirectionOnMap) return;
 
-      if (showLines) {{
-        directionLine = L.polyline(coords, {{
-          color: "#059669",
-          weight: 4.5,
-          opacity: 0.92
-        }})
-          .bindTooltip("ផ្លូវតាមថ្នល់ពីទីតាំងអ្នកទៅ Pin")
-          .addTo(map);
-      }}
+      directionLine = L.polyline(coords, {{
+        color: "#059669",
+        weight: 4.5,
+        opacity: 0.92
+      }})
+        .bindTooltip("ផ្លូវតាមថ្នល់ពីទីតាំងអ្នកទៅ Pin")
+        .addTo(map);
 
       const distText = formatDistance(distMeters);
       statusBox.textContent = `🧭 ចម្ងាយផ្លូវទៅ Pin #${{selectedIdx + 1}}៖ ${{distText}}`;
@@ -1115,10 +1104,10 @@ def _render_map_html(
         map.removeLayer(routeLine);
         routeLine = null;
       }}
-      if (!showLines || latLngs.length < 2) return;
+      if (latLngs.length < 2) return;
 
       const built = await buildRoadPolylineCoords(latLngs);
-      if (seq !== routeRenderSeq || !showLines) return;
+      if (seq !== routeRenderSeq) return;
 
       const finalCoords = Array.isArray(built) ? built : built.coords;
       routeLine = L.polyline(finalCoords, {{
@@ -1235,7 +1224,10 @@ def _render_map_html(
       const points = getFilteredPoints();
       if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) return;
       const pt = points[selectedIdx];
-      const uidToSend = TARGET_USER_ID || pt.user_id || 0;
+      let uidToSend = TARGET_USER_ID || pt.user_id || 0;
+      if (uidToSend >= {DRAFT_TEMP_USER_BASE}) {{
+        uidToSend = uidToSend - {DRAFT_TEMP_USER_BASE};
+      }}
       const btn = document.getElementById("btnDeletePin");
       if (btn) btn.disabled = true;
 
@@ -1274,7 +1266,10 @@ def _render_map_html(
     async function clearAllPins() {{
       if (allPoints.length === 0) return;
       if (!window.confirm("តើអ្នកចង់លុប Pin ទាំងអស់របស់ User (ពី DB) មែនទេ?")) return;
-      const uidToSend = TARGET_USER_ID || (allPoints[0] && allPoints[0].user_id) || 0;
+      let uidToSend = TARGET_USER_ID || (allPoints[0] && allPoints[0].user_id) || 0;
+      if (uidToSend >= {DRAFT_TEMP_USER_BASE}) {{
+        uidToSend = uidToSend - {DRAFT_TEMP_USER_BASE};
+      }}
       const resp = await fetch("/api/clear-pins", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
