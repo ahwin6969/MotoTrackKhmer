@@ -417,7 +417,7 @@ def _render_map_html(
     <div class="detail-box" id="pinDetailBox"></div>
 
     <div class="dir-card">
-      <div class="dir-hint">ចុច «Directions» ដើម្បីគូសផ្លូវលើ Map ពីទីតាំងអ្នកទៅ Pin ឬចុច «Google Maps» ដើម្បីបើក Google Maps។</div>
+      <div class="dir-hint">ចុច «Directions» ដើម្បីគូសផ្លូវតាមថ្នល់លើ Map ពីទីតាំងអ្នកទៅ Pin ឬចុច «Google Maps»។</div>
       <div id="dirStatusBox" class="dir-status"></div>
       <div class="dir-actions">
         <button class="btn-dir" onclick="drawMapDirections()">🧭 Directions</button>
@@ -470,6 +470,8 @@ def _render_map_html(
     let directionLine = null;
     let showLines = true;
     let showDirectionOnMap = false;
+    let routeRenderSeq = 0;
+    let dirRenderSeq = 0;
 
     const initCenter = allPoints.length > 0
       ? [allPoints[allPoints.length - 1].lat, allPoints[allPoints.length - 1].lon]
@@ -599,7 +601,7 @@ def _render_map_html(
       const btn = document.getElementById("lineToggleBtn");
       btn.classList.toggle("line-off", !showLines);
       renderMap(false);
-      showToast(showLines ? "បានបើកបង្ហាញ Line" : "បានបិទ Line");
+      showToast(showLines ? "បានបើកបង្ហាញ Line តាមផ្លូវ" : "បានបិទ Line");
     }}
 
     function cycleTileLayer() {{
@@ -700,6 +702,56 @@ def _render_map_html(
       return `${{Math.round(meters)}} m`;
     }}
 
+    async function fetchOsrmSegment(fromLatLng, toLatLng) {{
+      const url =
+        `https://router.project-osrm.org/route/v1/driving/` +
+        `${{fromLatLng[1]}},${{fromLatLng[0]}};${{toLatLng[1]}},${{toLatLng[0]}}` +
+        `?overview=full&geometries=geojson`;
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error("OSRM HTTP error");
+      const data = await resp.json();
+      const route = data && data.routes && data.routes[0];
+      if (!route || !route.geometry || !Array.isArray(route.geometry.coordinates)) {{
+        throw new Error("Invalid OSRM route");
+      }}
+      const coords = route.geometry.coordinates.map(([lon, lat]) => [lat, lon]);
+      return {{
+        coords,
+        distanceMeters: Number(route.distance) || 0,
+        durationSeconds: Number(route.duration) || 0
+      }};
+    }}
+
+    async function buildRoadPolylineCoords(latLngs) {{
+      if (latLngs.length < 2) return latLngs;
+      const mergedCoords = [];
+      let totalRoadMeters = 0;
+
+      for (let i = 0; i < latLngs.length - 1; i++) {{
+        const a = latLngs[i];
+        const b = latLngs[i + 1];
+        try {{
+          const seg = await fetchOsrmSegment(a, b);
+          totalRoadMeters += seg.distanceMeters;
+          if (seg.coords.length > 0) {{
+            if (mergedCoords.length > 0) {{
+              mergedCoords.push(...seg.coords.slice(1));
+            }} else {{
+              mergedCoords.push(...seg.coords);
+            }}
+          }} else {{
+            if (mergedCoords.length === 0) mergedCoords.push(a);
+            mergedCoords.push(b);
+          }}
+        }} catch (_) {{
+          totalRoadMeters += distanceMeters(a[0], a[1], b[0], b[1]);
+          if (mergedCoords.length === 0) mergedCoords.push(a);
+          mergedCoords.push(b);
+        }}
+      }}
+      return {{ coords: mergedCoords, distanceMeters: totalRoadMeters }};
+    }}
+
     function rebuildDropdown(points) {{
       const sel = document.getElementById("pinSeqSelect");
       sel.innerHTML = "";
@@ -775,7 +827,7 @@ def _render_map_html(
       return `https://www.google.com/maps/dir/?api=1&destination=${{pt.lat}},${{pt.lon}}&travelmode=driving`;
     }}
 
-    function drawMapDirections() {{
+    async function drawMapDirections() {{
       const points = getFilteredPoints();
       const statusBox = document.getElementById("dirStatusBox");
       if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) {{
@@ -784,6 +836,7 @@ def _render_map_html(
       }}
       const pt = points[selectedIdx];
       showDirectionOnMap = true;
+      const currentSeq = ++dirRenderSeq;
 
       if (directionLine) {{
         map.removeLayer(directionLine);
@@ -791,7 +844,7 @@ def _render_map_html(
       }}
 
       if (!myLatLng) {{
-        statusBox.textContent = `គោលដៅ Pin #${{selectedIdx + 1}} (${{pt.lat.toFixed(5)}}, ${{pt.lon.toFixed(5)}}) — ចុច «ទីតាំងខ្ញុំ» ដើម្បីគូសពីទីតាំងអ្នក`;
+        statusBox.textContent = `គោលដៅ Pin #${{selectedIdx + 1}} (${{pt.lat.toFixed(5)}}, ${{pt.lon.toFixed(5)}}) — ចុច «ទីតាំងខ្ញុំ» ដើម្បីគូសផ្លូវ`;
         statusBox.classList.add("show");
         map.setView([pt.lat, pt.lon], Math.max(map.getZoom(), 16));
         showToast("បានផ្តោតលើ Pin ។ ចុច «ទីតាំងខ្ញុំ» ដើម្បីគូសផ្លូវពីទីតាំងអ្នក");
@@ -799,24 +852,58 @@ def _render_map_html(
       }}
 
       updateMyMarker();
+      statusBox.textContent = "⏳ កំពុងគណនាផ្លូវតាមថ្នល់...";
+      statusBox.classList.add("show");
+
+      let coords = [myLatLng, [pt.lat, pt.lon]];
+      let distMeters = distanceMeters(myLatLng[0], myLatLng[1], pt.lat, pt.lon);
+
+      try {{
+        const seg = await fetchOsrmSegment(myLatLng, [pt.lat, pt.lon]);
+        if (seg.coords.length > 0) coords = seg.coords;
+        if (seg.distanceMeters > 0) distMeters = seg.distanceMeters;
+      }} catch (_) {{
+        // Fallback ទៅខ្សែត្រង់ប្រសិនបើ OSRM មិនឆ្លើយតប
+      }}
+
+      if (currentSeq !== dirRenderSeq || !showDirectionOnMap) return;
+
       if (showLines) {{
-        directionLine = L.polyline([myLatLng, [pt.lat, pt.lon]], {{
+        directionLine = L.polyline(coords, {{
           color: "#059669",
-          weight: 4,
-          opacity: 0.9,
-          dashArray: "8, 6"
+          weight: 4.5,
+          opacity: 0.92
         }})
-          .bindTooltip("ផ្លូវពីទីតាំងអ្នកទៅ Pin")
+          .bindTooltip("ផ្លូវតាមថ្នល់ពីទីតាំងអ្នកទៅ Pin")
           .addTo(map);
       }}
 
-      const distText = formatDistance(distanceMeters(myLatLng[0], myLatLng[1], pt.lat, pt.lon));
-      statusBox.textContent = `🧭 ចម្ងាយទៅ Pin #${{selectedIdx + 1}}៖ ${{distText}}`;
+      const distText = formatDistance(distMeters);
+      statusBox.textContent = `🧭 ចម្ងាយផ្លូវទៅ Pin #${{selectedIdx + 1}}៖ ${{distText}}`;
       statusBox.classList.add("show");
 
       const bounds = L.latLngBounds([myLatLng, [pt.lat, pt.lon]]);
       map.fitBounds(bounds, {{ padding: [50, 50], maxZoom: 17 }});
-      showToast(`បានបង្ហាញ Directions (${{distText}}) លើផែនទី`);
+      showToast(`បានបង្ហាញផ្លូវ (${{distText}}) លើផែនទី`);
+    }}
+
+    async function renderRouteLine(latLngs) {{
+      const seq = ++routeRenderSeq;
+      if (routeLine) {{
+        map.removeLayer(routeLine);
+        routeLine = null;
+      }}
+      if (!showLines || latLngs.length < 2) return;
+
+      const built = await buildRoadPolylineCoords(latLngs);
+      if (seq !== routeRenderSeq || !showLines) return;
+
+      const finalCoords = Array.isArray(built) ? built : built.coords;
+      routeLine = L.polyline(finalCoords, {{
+        color: "#2563eb",
+        weight: 3.5,
+        opacity: 0.85
+      }}).addTo(map);
     }}
 
     function renderMap(shouldFitPoints = false) {{
@@ -864,13 +951,7 @@ def _render_map_html(
         markerLayers.push(m);
       }});
 
-      if (showLines && latLngs.length > 1) {{
-        routeLine = L.polyline(latLngs, {{
-          color: "#2563eb",
-          weight: 3,
-          opacity: 0.8
-        }}).addTo(map);
-      }}
+      renderRouteLine(latLngs);
 
       if (showDirectionOnMap && points[selectedIdx]) {{
         drawMapDirections();
@@ -899,6 +980,7 @@ def _render_map_html(
     function clearSelection() {{
       selectedIdx = -1;
       showDirectionOnMap = false;
+      dirRenderSeq++;
       const statusBox = document.getElementById("dirStatusBox");
       statusBox.textContent = "";
       statusBox.classList.remove("show");
