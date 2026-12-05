@@ -79,6 +79,7 @@ ADMIN_USERNAME = (
 
 PREMIUM_POOL_USER_ID = int(os.environ.get("PREMIUM_POOL_USER_ID", "9999990001"))
 SUPER_POOL_USER_ID = int(os.environ.get("SUPER_POOL_USER_ID", "9999990002"))
+DRAFT_TEMP_USER_BASE = 8888800000
 DEFAULT_SEED_PINS = int(os.environ.get("DEFAULT_SEED_PINS", "50"))
 SUPER_SEED_PINS = int(os.environ.get("SUPER_SEED_PINS", "20"))
 
@@ -106,6 +107,7 @@ _bot_loop: asyncio.AbstractEventLoop | None = None
 _pending_other_note: dict[int, int] = {}
 
 MAP_FILE_PATTERN = re.compile(r"^map_\d+\.html$")
+PREVIEW_MAP_PATTERN = re.compile(r"^map_preview_\d+\.html$")
 flask_app = Flask(__name__)
 
 
@@ -160,6 +162,222 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         return remaining_pins, last_lat, last_lon
     finally:
         conn.close()
+
+
+def get_pool_pin_counts() -> tuple[int, int]:
+    """ត្រឡប់ចំនួន Pin ក្នុង (Premium Pool, Super Premium Pool)។"""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (PREMIUM_POOL_USER_ID,),
+        )
+        std_count = int(cursor.fetchone()[0])
+
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (SUPER_POOL_USER_ID,),
+        )
+        super_count = int(cursor.fetchone()[0])
+        return std_count, super_count
+    finally:
+        conn.close()
+
+
+def get_draft_count(target_user_id: int) -> int:
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM seed_drafts WHERE target_user_id = ?",
+            (target_user_id,),
+        )
+        return int(cursor.fetchone()[0])
+    finally:
+        conn.close()
+
+
+def prepare_seed_draft(
+    target_user_id: int,
+    limit: int | None = None,
+    pool_user_id: int = PREMIUM_POOL_USER_ID,
+) -> int:
+    """ចម្លង Pin ពី Pool ចូលតារាង seed_drafts របស់ target_user_id សម្រាប់ Admin ឆែក និងកែ/លុបមុនផ្ញើ។"""
+    now_str = kh_now().strftime("%Y-%m-%d %H:%M:%S")
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("PRAGMA table_info(locations)")
+            cols = {row[1] for row in cursor.fetchall()}
+            has_note = "note" in cols
+
+            sql = """
+                SELECT latitude, longitude, timestamp, {note_col}
+                FROM locations
+                WHERE user_id = ?
+                ORDER BY id ASC
+            """.format(note_col="note" if has_note else "''")
+            params: list[object] = [pool_user_id]
+            if limit is not None and limit > 0:
+                sql += " LIMIT ?"
+                params.append(limit)
+
+            cursor.execute(sql, params)
+            pool_rows = cursor.fetchall()
+
+            cursor.execute(
+                "DELETE FROM seed_drafts WHERE target_user_id = ?",
+                (target_user_id,),
+            )
+            inserted = 0
+            for lat, lon, ts_str, note_str in pool_rows:
+                cursor.execute(
+                    """
+                    INSERT INTO seed_drafts (target_user_id, latitude, longitude, timestamp, note)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        target_user_id,
+                        float(lat),
+                        float(lon),
+                        str(ts_str or now_str),
+                        str(note_str or "").strip()[:250],
+                    ),
+                )
+                inserted += 1
+            conn.commit()
+            return inserted
+        finally:
+            conn.close()
+
+
+def delete_draft_pin_from_db(
+    target_user_id: int,
+    pin_id: int | None = None,
+    lat: float | None = None,
+    lon: float | None = None,
+    timestamp_str: str | None = None,
+) -> tuple[bool, int]:
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            deleted = 0
+            if pin_id is not None:
+                cursor.execute(
+                    "DELETE FROM seed_drafts WHERE id = ? AND target_user_id = ?",
+                    (pin_id, target_user_id),
+                )
+                deleted = int(cursor.rowcount)
+
+            if deleted == 0 and lat is not None and lon is not None:
+                if timestamp_str:
+                    cursor.execute(
+                        """
+                        DELETE FROM seed_drafts
+                        WHERE id = (
+                            SELECT id FROM seed_drafts
+                            WHERE target_user_id = ?
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
+                              AND timestamp = ?
+                            ORDER BY id DESC
+                            LIMIT 1
+                        )
+                        """,
+                        (target_user_id, lat, lon, timestamp_str),
+                    )
+                    deleted = int(cursor.rowcount)
+
+                if deleted == 0:
+                    cursor.execute(
+                        """
+                        DELETE FROM seed_drafts
+                        WHERE id = (
+                            SELECT id FROM seed_drafts
+                            WHERE target_user_id = ?
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
+                            ORDER BY id DESC
+                            LIMIT 1
+                        )
+                        """,
+                        (target_user_id, lat, lon),
+                    )
+                    deleted = int(cursor.rowcount)
+
+            conn.commit()
+            cursor.execute(
+                "SELECT COUNT(*) FROM seed_drafts WHERE target_user_id = ?",
+                (target_user_id,),
+            )
+            rem = int(cursor.fetchone()[0])
+            return deleted > 0, rem
+        finally:
+            conn.close()
+
+
+def clear_draft_pins(target_user_id: int) -> int:
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "DELETE FROM seed_drafts WHERE target_user_id = ?",
+                (target_user_id,),
+            )
+            cnt = int(cursor.rowcount)
+            conn.commit()
+            return cnt
+        finally:
+            conn.close()
+
+
+def confirm_and_append_draft_to_user(target_user_id: int) -> int:
+    """បន្ថែម Pin ដែលនៅសល់ក្នុង seed_drafts ចូលទៅក្នុង Pin ពិតរបស់ User (មិនលុប Pin ចាស់របស់ User ឡើយ)។"""
+    now_str = kh_now().strftime("%Y-%m-%d %H:%M:%S")
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT latitude, longitude, timestamp, note
+                FROM seed_drafts
+                WHERE target_user_id = ?
+                ORDER BY id ASC
+                """,
+                (target_user_id,),
+            )
+            draft_rows = cursor.fetchall()
+
+            inserted = 0
+            for lat, lon, ts_str, note_str in draft_rows:
+                cursor.execute(
+                    """
+                    INSERT INTO locations (user_id, latitude, longitude, timestamp, note)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        target_user_id,
+                        float(lat),
+                        float(lon),
+                        str(ts_str or now_str),
+                        str(note_str or "").strip()[:250],
+                    ),
+                )
+                inserted += 1
+
+            cursor.execute(
+                "DELETE FROM seed_drafts WHERE target_user_id = ?",
+                (target_user_id,),
+            )
+            conn.commit()
+            return inserted
+        finally:
+            conn.close()
 
 
 def update_pin_note_in_db(location_id: int, user_id: int, note_text: str) -> bool:
@@ -297,6 +515,69 @@ async def rebuild_user_map(user_id: int) -> None:
             logger.error("Failed to build map for user %s: %s", user_id, exc)
 
 
+def rebuild_preview_map_sync(target_user_id: int) -> None:
+    """បង្កើតផែនទី Preview (map_preview_<user_id>.html) ពី seed_drafts ដោយមិនប៉ះពាល់ Pin ពិតរបស់ User។"""
+    if build_map is None:
+        return
+    temp_draft_uid = DRAFT_TEMP_USER_BASE + int(target_user_id)
+    now_str = kh_now().strftime("%Y-%m-%d %H:%M:%S")
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT latitude, longitude, timestamp, note
+                FROM seed_drafts
+                WHERE target_user_id = ?
+                ORDER BY id ASC
+                """,
+                (target_user_id,),
+            )
+            draft_rows = cursor.fetchall()
+
+            cursor.execute("DELETE FROM locations WHERE user_id = ?", (temp_draft_uid,))
+            for lat, lon, ts_str, note_str in draft_rows:
+                cursor.execute(
+                    """
+                    INSERT INTO locations (user_id, latitude, longitude, timestamp, note)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        temp_draft_uid,
+                        float(lat),
+                        float(lon),
+                        str(ts_str or now_str),
+                        str(note_str or ""),
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    try:
+        preview_file = MAPS_DIR / f"map_preview_{target_user_id}.html"
+        build_map(
+            user_id=temp_draft_uid,
+            db_path=DB_PATH,
+            output_path=preview_file,
+            output_dir=MAPS_DIR,
+        )
+    finally:
+        with _db_write_lock:
+            conn2 = get_db_connection()
+            try:
+                conn2.execute("DELETE FROM locations WHERE user_id = ?", (temp_draft_uid,))
+                conn2.commit()
+            finally:
+                conn2.close()
+
+
+async def rebuild_preview_map(target_user_id: int) -> None:
+    async with _map_lock:
+        await asyncio.to_thread(rebuild_preview_map_sync, target_user_id)
+
+
 def _dedupe_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r_km = 6371.0
     dlat = radians(lat2 - lat1)
@@ -358,13 +639,13 @@ def collect_all_users_pins_to_pool(
                 query = """
                     SELECT latitude, longitude, timestamp, note
                     FROM locations
-                    WHERE user_id IS NOT NULL AND user_id NOT IN (?, ?)
+                    WHERE user_id IS NOT NULL AND user_id NOT IN (?, ?) AND user_id < ?
                 """
             else:
                 query = """
                     SELECT latitude, longitude, timestamp, '' AS note
                     FROM locations
-                    WHERE user_id IS NOT NULL AND user_id NOT IN (?, ?)
+                    WHERE user_id IS NOT NULL AND user_id NOT IN (?, ?) AND user_id < ?
                 """
 
             if has_note and (
@@ -373,7 +654,7 @@ def collect_all_users_pins_to_pool(
                 query += " AND TRIM(COALESCE(note, '')) != ''"
 
             query += " ORDER BY timestamp ASC, id ASC"
-            cursor.execute(query, (PREMIUM_POOL_USER_ID, SUPER_POOL_USER_ID))
+            cursor.execute(query, (PREMIUM_POOL_USER_ID, SUPER_POOL_USER_ID, DRAFT_TEMP_USER_BASE))
             rows = cursor.fetchall()
 
             deduped: list[tuple[float, float, str, str]] = []
@@ -506,6 +787,7 @@ def home():
 def api_delete_pin():
     data = request.get_json(silent=True) or {}
     raw_user_id = data.get("user_id")
+    mode = str(data.get("mode") or "live").strip().lower()
     raw_pin_id = data.get("pin_id")
     raw_lat = data.get("lat")
     raw_lon = data.get("lon")
@@ -538,6 +820,29 @@ def api_delete_pin():
 
     ts_clean = str(timestamp_str).strip() if timestamp_str else None
 
+    if mode == "draft" and target_user_id >= DRAFT_TEMP_USER_BASE:
+        real_user_id = target_user_id - DRAFT_TEMP_USER_BASE
+        deleted, remaining_draft = delete_draft_pin_from_db(
+            target_user_id=real_user_id,
+            pin_id=pin_id,
+            lat=lat,
+            lon=lon,
+            timestamp_str=ts_clean,
+        )
+        if deleted:
+            rebuild_preview_map_sync(real_user_id)
+        return jsonify(
+            {
+                "ok": deleted,
+                "deleted": deleted,
+                "user_id": real_user_id,
+                "remaining_pins": remaining_draft,
+                "message": "បានលុប Pin ចេញពីកញ្ចប់ Draft Preview រួចរាល់"
+                if deleted
+                else "រកមិនឃើញ Pin ក្នុង Draft ទេ",
+            }
+        ), (200 if deleted else 404)
+
     deleted, remaining_pins = delete_single_pin_from_db(
         user_id=target_user_id,
         pin_id=pin_id,
@@ -566,6 +871,7 @@ def api_delete_pin():
 def api_clear_pins():
     data = request.get_json(silent=True) or {}
     raw_user_id = data.get("user_id")
+    mode = str(data.get("mode") or "live").strip().lower()
     if raw_user_id is None:
         return jsonify({"ok": False, "error": "missing user_id"}), 400
 
@@ -573,6 +879,20 @@ def api_clear_pins():
         target_user_id = int(raw_user_id)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "invalid user_id"}), 400
+
+    if mode == "draft" and target_user_id >= DRAFT_TEMP_USER_BASE:
+        real_user_id = target_user_id - DRAFT_TEMP_USER_BASE
+        deleted_count = clear_draft_pins(real_user_id)
+        rebuild_preview_map_sync(real_user_id)
+        return jsonify(
+            {
+                "ok": True,
+                "user_id": real_user_id,
+                "deleted_count": deleted_count,
+                "remaining_pins": 0,
+                "message": f"បានលុប Pin Draft ទាំងអស់ ({deleted_count} Pin) រួចរាល់",
+            }
+        ), 200
 
     deleted_count = delete_user_pins(target_user_id)
     rebuild_user_map_sync(target_user_id)
@@ -590,7 +910,7 @@ def api_clear_pins():
 
 @flask_app.route("/maps/<path:filename>")
 def serve_map(filename):
-    if not MAP_FILE_PATTERN.match(filename):
+    if not (MAP_FILE_PATTERN.match(filename) or PREVIEW_MAP_PATTERN.match(filename)):
         abort(404)
     resp = send_from_directory(MAPS_DIR, filename)
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -599,7 +919,7 @@ def serve_map(filename):
 
 @flask_app.route("/<path:filename>")
 def serve_map_root(filename):
-    if not MAP_FILE_PATTERN.match(filename):
+    if not (MAP_FILE_PATTERN.match(filename) or PREVIEW_MAP_PATTERN.match(filename)):
         abort(404)
     resp = send_from_directory(MAPS_DIR, filename)
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -698,6 +1018,19 @@ def init_db() -> None:
             """
         )
 
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS seed_drafts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_user_id INTEGER NOT NULL,
+                latitude REAL NOT NULL,
+                longitude REAL NOT NULL,
+                timestamp TEXT NOT NULL,
+                note TEXT DEFAULT ''
+            )
+            """
+        )
+
         cursor.execute("PRAGMA table_info(locations)")
         loc_columns = {row[1] for row in cursor.fetchall()}
         if "user_id" not in loc_columns:
@@ -718,6 +1051,9 @@ def init_db() -> None:
 
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_seed_drafts_target ON seed_drafts(target_user_id, id);"
         )
         conn.commit()
     finally:
@@ -1054,6 +1390,20 @@ def build_admin_user_keyboard(target_user_id: int, is_active: bool) -> InlineKey
             ],
             [
                 InlineKeyboardButton(
+                    "🔍 ឆែក Draft (≤5k)", callback_data=f"adm:prevstd:{target_user_id}"
+                ),
+                InlineKeyboardButton(
+                    "🔍⭐ ឆែក Draft (≥4k)", callback_data=f"adm:prevsup:{target_user_id}"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "✅ បញ្ជាក់បញ្ជូន Draft ទៅ User",
+                    callback_data=f"adm:confseed:{target_user_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
                     f"🎁➕ 30 ថ្ងៃ + {DEFAULT_SEED_PINS} Pin",
                     callback_data=f"adm:seed30:{target_user_id}",
                 ),
@@ -1062,6 +1412,14 @@ def build_admin_user_keyboard(target_user_id: int, is_active: bool) -> InlineKey
                 InlineKeyboardButton(
                     f"🎁⭐ 30 ថ្ងៃ + {SUPER_SEED_PINS} Super Pin",
                     callback_data=f"adm:sseed30:{target_user_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "📦 Collect (≤5k)", callback_data=f"adm:colstd:{target_user_id}"
+                ),
+                InlineKeyboardButton(
+                    "📦⭐ Collect (≥4k)", callback_data=f"adm:colsup:{target_user_id}"
                 ),
             ],
             [
@@ -1310,6 +1668,84 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
         )
+    elif action == "prevstd":
+        draft_cnt = await asyncio.to_thread(
+            prepare_seed_draft, target_user_id, DEFAULT_SEED_PINS, PREMIUM_POOL_USER_ID
+        )
+        await rebuild_preview_map(target_user_id)
+        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html"
+        await query.answer(f"បានរៀបចំ {draft_cnt} Pin ក្នុង Preview", show_alert=False)
+        await query.message.reply_text(
+            f"🔍 <b>ផែនទីពិនិត្យ Premium Draft (≤5,000៛)</b>\n"
+            f"• User ID៖ <code>{target_user_id}</code>\n"
+            f"• Pin រង់ចាំឆែក/កែលុប៖ <b>{draft_cnt} Pin</b>\n"
+            f"🗺️ ចុចចូលឆែក និងលុប Pin តាមចិត្ត៖ {preview_url}\n\n"
+            f"បន្ទាប់ពីឆែករួច សូមចុច <b>✅ បញ្ជាក់បញ្ជូន Draft ទៅ User</b> (Pin ចាស់របស់ User មិនបាត់ទេ គ្រាន់តែបន្ថែមពីលើ)។",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
+        )
+    elif action == "prevsup":
+        draft_cnt = await asyncio.to_thread(
+            prepare_seed_draft, target_user_id, SUPER_SEED_PINS, SUPER_POOL_USER_ID
+        )
+        await rebuild_preview_map(target_user_id)
+        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html"
+        await query.answer(f"បានរៀបចំ {draft_cnt} Super Pin ក្នុង Preview", show_alert=False)
+        await query.message.reply_text(
+            f"🔍⭐ <b>ផែនទីពិនិត្យ Super Premium Draft (≥4,000៛)</b>\n"
+            f"• User ID៖ <code>{target_user_id}</code>\n"
+            f"• Super Pin រង់ចាំឆែក/កែលុប៖ <b>{draft_cnt} Pin</b>\n"
+            f"🗺️ ចុចចូលឆែក និងលុប Pin តាមចិត្ត៖ {preview_url}\n\n"
+            f"បន្ទាប់ពីឆែករួច សូមចុច <b>✅ បញ្ជាក់បញ្ជូន Draft ទៅ User</b> (Pin ចាស់របស់ User មិនបាត់ទេ គ្រាន់តែបន្ថែមពីលើ)។",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
+        )
+    elif action == "confseed":
+        new_until = grant_subscription_days(target_user_id, 30, now)
+        added = await asyncio.to_thread(confirm_and_append_draft_to_user, target_user_id)
+        await rebuild_user_map(target_user_id)
+        rem, _, _ = get_user_location_stats(target_user_id)
+        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+
+        user_notified = False
+        try:
+            await context.bot.send_message(
+                chat_id=target_user_id,
+                text=(
+                    f"🎁✅ <b>កញ្ចប់ Premium របស់អ្នកត្រូវបានបញ្ជូនរួចរាល់!</b>\n"
+                    f"• ថែមសុពលភាព៖ <b>30 ថ្ងៃ</b> (ដល់ <code>{new_until:%Y-%m-%d %H:%M}</code>)\n"
+                    f"• Pin ថ្មីដែលបានបន្ថែមជូន៖ <b>+{added} Pin</b> (Pin ចាស់របស់អ្នកនៅដដែល!)\n"
+                    f"• Pin សរុបបច្ចុប្បន្ន៖ <b>{rem} Pin</b>\n"
+                    f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}"
+                ),
+                parse_mode="HTML",
+                protect_content=True,
+            )
+            user_notified = True
+        except Exception as exc:
+            logger.warning("Could not notify confirmed user %s: %s", target_user_id, exc)
+
+        notify_status = (
+            "បានផ្ញើសារជូន User រួច"
+            if user_notified
+            else "មិនទាន់បានផ្ញើសារទៅ User (User ប្រហែលមិនទាន់ចុច /start)"
+        )
+
+        await query.answer(f"បានបញ្ជាក់ និងបន្ថែម +{added} Pin", show_alert=False)
+        await query.message.reply_text(
+            f"✅🎉 <b>បញ្ជាក់ និងបញ្ជូន Pin ទៅ User រួចរាល់!</b>\n"
+            f"• User ID៖ <code>{target_user_id}</code>\n"
+            f"• សុពលភាពដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
+            f"• Pin ដែលបន្ថែមថ្មី (រក្សា Pin ចាស់របស់ User ដដែល)៖ <b>+{added} Pin</b>\n"
+            f"• Pin សរុបរបស់ User៖ <b>{rem} Pin</b>\n"
+            f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
+            f"🗺️ ផែនទីពិតរបស់ User៖ {map_url}",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
+        )
     elif action == "seed30":
         new_until = grant_subscription_days(target_user_id, 30, now)
         added = await asyncio.to_thread(
@@ -1326,7 +1762,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 text=(
                     f"🎁🎉 <b>កញ្ចប់ Premium របស់អ្នកត្រូវបានបើកដំណើរការ!</b>\n"
                     f"• ថែមសុពលភាព៖ <b>30 ថ្ងៃ</b> (ដល់ <code>{new_until:%Y-%m-%d %H:%M}</code>)\n"
-                    f"• Pin ចាប់ផ្តើមដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
+                    f"• Pin ចាប់ផ្តើមដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (Pin ចាស់នៅដដែល · សរុប៖ <b>{rem} Pin</b>)\n"
                     f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}"
                 ),
                 parse_mode="HTML",
@@ -1372,7 +1808,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 text=(
                     f"🎁⭐ <b>កញ្ចប់ Super Premium របស់អ្នកត្រូវបានបើកដំណើរការ!</b>\n"
                     f"• ថែមសុពលភាព៖ <b>30 ថ្ងៃ</b> (ដល់ <code>{new_until:%Y-%m-%d %H:%M}</code>)\n"
-                    f"• Super Pin (≥4,000៛) ដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
+                    f"• Super Pin (≥4,000៛) ដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (Pin ចាស់នៅដដែល · សរុប៖ <b>{rem} Pin</b>)\n"
                     f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}"
                 ),
                 parse_mode="HTML",
@@ -1398,6 +1834,48 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"• Super Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
             f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
             f"🗺️ ផែនទីរបស់ User៖ {map_url}",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
+        )
+    elif action == "colstd":
+        raw_total, saved_count = await asyncio.to_thread(
+            collect_all_users_pins_to_pool,
+            15.0,
+            False,
+            None,
+            5000,
+            PREMIUM_POOL_USER_ID,
+        )
+        await rebuild_user_map(PREMIUM_POOL_USER_ID)
+        pool_url = f"{MAP_BASE_URL}/maps/map_{PREMIUM_POOL_USER_ID}.html"
+        await query.answer(f"បាន Collect {saved_count} Pin (≤5,000៛)", show_alert=False)
+        await query.message.reply_text(
+            f"📦 <b>Collect Premium Pool (≤5,000៛) រួចរាល់</b>\n"
+            f"• អានពី User ផ្សេង៖ <b>{raw_total} Pin</b>\n"
+            f"• រក្សាក្នុង Pool៖ <b>{saved_count} Pin</b>\n"
+            f"🗺️ ផែនទីគំរូ៖ {pool_url}",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
+        )
+    elif action == "colsup":
+        raw_total, saved_count = await asyncio.to_thread(
+            collect_all_users_pins_to_pool,
+            15.0,
+            False,
+            4000,
+            None,
+            SUPER_POOL_USER_ID,
+        )
+        await rebuild_user_map(SUPER_POOL_USER_ID)
+        pool_url = f"{MAP_BASE_URL}/maps/map_{SUPER_POOL_USER_ID}.html"
+        await query.answer(f"បាន Collect {saved_count} Super Pin (≥4,000៛)", show_alert=False)
+        await query.message.reply_text(
+            f"📦⭐ <b>Collect Super Pool (≥4,000៛) រួចរាល់</b>\n"
+            f"• អានពី User ផ្សេង៖ <b>{raw_total} Pin</b>\n"
+            f"• រក្សាក្នុង Pool៖ <b>{saved_count} Pin</b>\n"
+            f"🗺️ ផែនទីគំរូ៖ {pool_url}",
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
             protect_content=True,
@@ -1551,7 +2029,7 @@ async def seed_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     await update.message.reply_text(
         f"🎁 <b>ផ្ទេរ Pin {pack_name} ទៅ ID <code>{target_user_id}</code> រួចរាល់</b>\n"
-        f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b>\n"
+        f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (Pin ចាស់នៅដដែល)\n"
         f"• Pin សរុបដែល User កំពុងមាន៖ <b>{remaining_pins} Pin</b>\n"
         f"🗺️ ផែនទីរបស់ User៖ {map_url}",
         parse_mode="HTML",
@@ -1666,8 +2144,10 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     exists, is_active_val, started_at, paid_until_str, remaining_pins, last_lat, last_lon = (
         get_single_user_details(target_user_id)
     )
+    std_pool_cnt, sup_pool_cnt = get_pool_pin_counts()
+    draft_cnt = get_draft_count(target_user_id)
 
-    if not exists and remaining_pins == 0:
+    if not exists and remaining_pins == 0 and draft_cnt == 0:
         await update.message.reply_text(
             f"រកមិនឃើញទិន្នន័យសម្រាប់ Account ID {target_user_id} ទេ។",
             protect_content=True,
@@ -1707,6 +2187,8 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"• ចាប់ផ្តើម៖ {started_at or 'មិនទាន់មាន'}\n"
         f"• ផុតកំណត់៖ {paid_dt:%Y-%m-%d %H:%M}\n"
         f"• Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
+        f"• 🔍 Draft រង់ចាំបញ្ជាក់៖ <b>{draft_cnt} Pin</b>\n"
+        f"• 📦 Pool ស្តុក (≤5k / ≥4k)៖ <b>{std_pool_cnt} Pin</b> / <b>{sup_pool_cnt} Super Pin</b>\n"
         f"• កូអរដោនេចុងក្រោយ៖ {coord_line}{map_line}",
         parse_mode="HTML",
         reply_markup=build_admin_user_keyboard(target_user_id, is_active),
