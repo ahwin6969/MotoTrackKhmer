@@ -96,6 +96,9 @@ _new_pins_since_backup = 0
 _bot_app = None
 _bot_loop: asyncio.AbstractEventLoop | None = None
 
+# រក្សាស្ថានភាពរង់ចាំបំពេញ Other Note តាម user_id -> location_id
+_pending_other_note: dict[int, int] = {}
+
 MAP_FILE_PATTERN = re.compile(r"^map_\d+\.html$")
 flask_app = Flask(__name__)
 
@@ -108,6 +111,21 @@ def get_db_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.execute("PRAGMA busy_timeout=15000;")
     return conn
+
+
+def build_fare_note_keyboard(location_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("2,000៛", callback_data=f"note:2000៛:{location_id}"),
+                InlineKeyboardButton("3,000៛", callback_data=f"note:3000៛:{location_id}"),
+                InlineKeyboardButton("4,000៛", callback_data=f"note:4000៛:{location_id}"),
+            ],
+            [
+                InlineKeyboardButton("✏️ Other", callback_data=f"note:other:{location_id}"),
+            ],
+        ]
+    )
 
 
 def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
@@ -136,6 +154,26 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         return remaining_pins, last_lat, last_lon
     finally:
         conn.close()
+
+
+def update_pin_note_in_db(location_id: int, user_id: int, note_text: str) -> bool:
+    clean_note = note_text.strip()[:250]
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                UPDATE locations
+                SET note = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (clean_note, location_id, user_id),
+            )
+            conn.commit()
+            return int(cursor.rowcount) > 0
+        finally:
+            conn.close()
 
 
 def delete_single_pin_from_db(
@@ -436,7 +474,8 @@ def init_db() -> None:
                 user_id INTEGER,
                 latitude REAL NOT NULL,
                 longitude REAL NOT NULL,
-                timestamp TEXT NOT NULL
+                timestamp TEXT NOT NULL,
+                note TEXT DEFAULT ''
             )
             """
         )
@@ -457,6 +496,8 @@ def init_db() -> None:
         loc_columns = {row[1] for row in cursor.fetchall()}
         if "user_id" not in loc_columns:
             cursor.execute("ALTER TABLE locations ADD COLUMN user_id INTEGER")
+        if "note" not in loc_columns:
+            cursor.execute("ALTER TABLE locations ADD COLUMN note TEXT DEFAULT ''")
 
         cursor.execute("PRAGMA table_info(subscriptions)")
         sub_columns = {row[1] for row in cursor.fetchall()}
@@ -758,26 +799,27 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
 
 
 def save_location_keep_history(
-    user_id: int, lat: float, lon: float, timestamp_str: str
-) -> int:
+    user_id: int, lat: float, lon: float, timestamp_str: str, note: str = ""
+) -> tuple[int, int]:
     with _db_write_lock:
         conn = get_db_connection()
         try:
             cursor = conn.cursor()
             cursor.execute(
                 """
-                INSERT INTO locations (user_id, latitude, longitude, timestamp)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO locations (user_id, latitude, longitude, timestamp, note)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (user_id, lat, lon, timestamp_str),
+                (user_id, lat, lon, timestamp_str, note),
             )
+            location_id = int(cursor.lastrowid)
             cursor.execute(
                 "SELECT COUNT(*) FROM locations WHERE user_id = ?",
                 (user_id,),
             )
             remaining_pins = int(cursor.fetchone()[0])
             conn.commit()
-            return remaining_pins
+            return location_id, remaining_pins
         finally:
             conn.close()
 
@@ -936,6 +978,81 @@ def _background_backup_loop(interval_seconds: float) -> None:
                 scheduled_backup_job(None),
                 _bot_loop,
             )
+
+
+async def note_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+
+    user_id = query.from_user.id
+    parts = query.data.split(":", 2)
+    if len(parts) != 3 or parts[0] != "note":
+        return
+
+    fare_option, raw_loc_id = parts[1], parts[2]
+    try:
+        location_id = int(raw_loc_id)
+    except ValueError:
+        await query.answer("Pin ID មិនត្រឹមត្រូវ", show_alert=True)
+        return
+
+    if fare_option == "other":
+        _pending_other_note[user_id] = location_id
+        await query.answer("សូមវាយតម្លៃ ឬ Note ផ្ញើមក Bot", show_alert=False)
+        if query.message:
+            await query.message.reply_text(
+                "✏️ សូមវាយបញ្ចូលតម្លៃដែលអតិថិជនបានកក់ ឬ Note ជាក់លាក់របស់អ្នក (ឧទាហរណ៍៖ 5000៛ ឬ ភ្ញៀវកក់ 6,500៛ ទៅផ្សារថ្មី)៖",
+                protect_content=True,
+            )
+        return
+
+    _pending_other_note.pop(user_id, None)
+    updated = update_pin_note_in_db(location_id, user_id, fare_option)
+    if not updated:
+        await query.answer("រកមិនឃើញ Pin នេះទេ", show_alert=True)
+        return
+
+    await rebuild_user_map(user_id)
+    await query.answer(f"បានរក្សា Note: {fare_option}", show_alert=False)
+
+    if query.message:
+        map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
+        await query.message.edit_text(
+            f"✅ បានរក្សា Note របស់ Pin នេះ៖ <b>{fare_option}</b>\n"
+            f"🗺️ មើលផែនទី៖ {map_url}",
+            parse_mode="HTML",
+        )
+
+
+async def text_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.text or not update.effective_user:
+        return
+    text = update.message.text.strip()
+    if text.startswith("/"):
+        return
+
+    user_id = update.effective_user.id
+    location_id = _pending_other_note.get(user_id)
+    if location_id is None:
+        return
+
+    _pending_other_note.pop(user_id, None)
+    updated = update_pin_note_in_db(location_id, user_id, text)
+    if not updated:
+        await update.message.reply_text(
+            "⚠️ រកមិនឃើញ Pin ដើម្បីរក្សា Note ទេ។ សូមផ្ញើទីតាំងម្តងទៀត។",
+            protect_content=True,
+        )
+        return
+
+    await rebuild_user_map(user_id)
+    map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
+    await update.message.reply_text(
+        f"✅ បានរក្សា Note ចូល Pin រួចរាល់៖ {text}\n"
+        f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
+        protect_content=True,
+    )
 
 
 async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1455,7 +1572,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
         return
 
-    remaining_pins = save_location_keep_history(user_id, lat, lon, now_str)
+    location_id, remaining_pins = save_location_keep_history(user_id, lat, lon, now_str, note="")
     await rebuild_user_map(user_id)
 
     map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
@@ -1466,6 +1583,12 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"🕒 ម៉ោង៖ {now_str}\n"
         f"⏳ សុពលភាពនៅសល់៖ {rem_text}\n\n"
         f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
+        protect_content=True,
+    )
+
+    await update.message.reply_text(
+        "💵 ជ្រើសតម្លៃដែលអតិថិជនបានកក់ ដើម្បីរក្សាចូល Note Pin នេះ៖",
+        reply_markup=build_fare_note_keyboard(location_id),
         protect_content=True,
     )
 
@@ -1504,8 +1627,10 @@ def main() -> None:
     application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CommandHandler("user", user_info_command))
     application.add_handler(CommandHandler("backup", backup_command))
+    application.add_handler(CallbackQueryHandler(note_callback_handler, pattern=r"^note:"))
     application.add_handler(CallbackQueryHandler(admin_callback_handler, pattern=r"^adm:"))
     application.add_handler(MessageHandler(filters.LOCATION, handle_location))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_note_handler))
 
     if application.job_queue:
         application.job_queue.run_repeating(
