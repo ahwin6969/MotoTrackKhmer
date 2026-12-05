@@ -128,20 +128,20 @@ def _render_map_html(
       border: none;
     }}
     .user-arrow-badge {{
-      width: 34px;
-      height: 34px;
+      width: 36px;
+      height: 36px;
       border-radius: 50%;
       background: #ffffff;
-      border: 2px solid #2563eb;
-      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.28);
+      border: 2.5px solid #2563eb;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.3);
       display: flex;
       align-items: center;
       justify-content: center;
       transition: transform 0.2s ease;
     }}
     .user-arrow-svg {{
-      width: 20px;
-      height: 20px;
+      width: 21px;
+      height: 21px;
       display: block;
     }}
     .pin-popup-card {{
@@ -554,10 +554,8 @@ def _render_map_html(
     let myMarker = null;
     let watchId = null;
     let markerLayers = [];
-    let routeLine = null;
     let directionLine = null;
     let showDirectionOnMap = false;
-    let routeRenderSeq = 0;
     let dirRenderSeq = 0;
 
     const initCenter = allPoints.length > 0
@@ -746,8 +744,8 @@ def _render_map_html(
     function createUserArrowIcon(angleDeg) {{
       return L.divIcon({{
         className: "user-arrow-wrap",
-        iconSize: [34, 34],
-        iconAnchor: [17, 17],
+        iconSize: [36, 36],
+        iconAnchor: [18, 18],
         html:
           `<div class="user-arrow-badge" style="transform: rotate(${{angleDeg.toFixed(1)}}deg);">` +
           `<svg class="user-arrow-svg" viewBox="0 0 24 24" fill="#2563eb" aria-hidden="true">` +
@@ -766,7 +764,7 @@ def _render_map_html(
       }} else {{
         myMarker = L.marker(myLatLng, {{
           icon,
-          zIndexOffset: 900
+          zIndexOffset: 950
         }})
           .bindTooltip("ទិសដៅរបស់អ្នក")
           .addTo(map);
@@ -775,16 +773,40 @@ def _render_map_html(
       if (locBtn) locBtn.classList.add("active");
     }}
 
+    function applyGeolocationPosition(pos) {{
+      if (!pos || !pos.coords) return;
+      const prevLatLng = myLatLng;
+      const nextLatLng = [pos.coords.latitude, pos.coords.longitude];
+      if (typeof pos.coords.heading === "number" && !Number.isNaN(pos.coords.heading)) {{
+        myHeadingDeg = pos.coords.heading;
+      }} else if (prevLatLng) {{
+        const moved = distanceMeters(prevLatLng[0], prevLatLng[1], nextLatLng[0], nextLatLng[1]);
+        if (moved >= 1.5) {{
+          myHeadingDeg = computeBearingDeg(prevLatLng, nextLatLng);
+        }}
+      }}
+      myLatLng = nextLatLng;
+      updateMyMarker();
+      renderDetail();
+    }}
+
     function startHeadingWatch() {{
       if (!navigator.geolocation || watchId !== null) return;
       watchId = navigator.geolocation.watchPosition(
         (pos) => {{
-          myLatLng = [pos.coords.latitude, pos.coords.longitude];
-          if (typeof pos.coords.heading === "number" && !Number.isNaN(pos.coords.heading)) {{
-            myHeadingDeg = pos.coords.heading;
-          }}
-          updateMyMarker();
-          renderDetail();
+          applyGeolocationPosition(pos);
+        }},
+        () => {{}},
+        {{ enableHighAccuracy: true, maximumAge: 1500, timeout: 10000 }}
+      );
+    }}
+
+    function startLiveUserArrow() {{
+      if (!navigator.geolocation) return;
+      startHeadingWatch();
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {{
+          applyGeolocationPosition(pos);
         }},
         () => {{}},
         {{ enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }}
@@ -799,12 +821,7 @@ def _render_map_html(
       startHeadingWatch();
       navigator.geolocation.getCurrentPosition(
         (pos) => {{
-          myLatLng = [pos.coords.latitude, pos.coords.longitude];
-          if (typeof pos.coords.heading === "number" && !Number.isNaN(pos.coords.heading)) {{
-            myHeadingDeg = pos.coords.heading;
-          }}
-          updateMyMarker();
-          renderDetail();
+          applyGeolocationPosition(pos);
           if (typeof onSuccess === "function") {{
             onSuccess();
           }}
@@ -903,36 +920,6 @@ def _render_map_html(
         distanceMeters: Number(route.distance) || 0,
         durationSeconds: Number(route.duration) || 0
       }};
-    }}
-
-    async function buildRoadPolylineCoords(latLngs) {{
-      if (latLngs.length < 2) return latLngs;
-      const mergedCoords = [];
-      let totalRoadMeters = 0;
-
-      for (let i = 0; i < latLngs.length - 1; i++) {{
-        const a = latLngs[i];
-        const b = latLngs[i + 1];
-        try {{
-          const seg = await fetchOsrmSegment(a, b);
-          totalRoadMeters += seg.distanceMeters;
-          if (seg.coords.length > 0) {{
-            if (mergedCoords.length > 0) {{
-              mergedCoords.push(...seg.coords.slice(1));
-            }} else {{
-              mergedCoords.push(...seg.coords);
-            }}
-          }} else {{
-            if (mergedCoords.length === 0) mergedCoords.push(a);
-            mergedCoords.push(b);
-          }}
-        }} catch (_) {{
-          totalRoadMeters += distanceMeters(a[0], a[1], b[0], b[1]);
-          if (mergedCoords.length === 0) mergedCoords.push(a);
-          mergedCoords.push(b);
-        }}
-      }}
-      return {{ coords: mergedCoords, distanceMeters: totalRoadMeters }};
     }}
 
     function rebuildDropdown(points) {{
@@ -1098,34 +1085,11 @@ def _render_map_html(
       showToast(`បានបង្ហាញផ្លូវ (${{distText}}) លើផែនទី`);
     }}
 
-    async function renderRouteLine(latLngs) {{
-      const seq = ++routeRenderSeq;
-      if (routeLine) {{
-        map.removeLayer(routeLine);
-        routeLine = null;
-      }}
-      if (latLngs.length < 2) return;
-
-      const built = await buildRoadPolylineCoords(latLngs);
-      if (seq !== routeRenderSeq) return;
-
-      const finalCoords = Array.isArray(built) ? built : built.coords;
-      routeLine = L.polyline(finalCoords, {{
-        color: "#2563eb",
-        weight: 3.5,
-        opacity: 0.85
-      }}).addTo(map);
-    }}
-
     function renderMap(shouldFitPoints = false, openSelectedPopup = false) {{
       const points = getFilteredPoints();
 
       markerLayers.forEach((m) => map.removeLayer(m));
       markerLayers = [];
-      if (routeLine) {{
-        map.removeLayer(routeLine);
-        routeLine = null;
-      }}
       if (directionLine) {{
         map.removeLayer(directionLine);
         directionLine = null;
@@ -1170,8 +1134,6 @@ def _render_map_html(
 
         markerLayers.push(m);
       }});
-
-      renderRouteLine(latLngs);
 
       if (showDirectionOnMap && points[selectedIdx]) {{
         drawMapDirections();
@@ -1220,6 +1182,15 @@ def _render_map_html(
       showToast("បានទាញយក JSON");
     }}
 
+    function removePinFromLocalState(targetPt) {{
+      allPoints = allPoints.filter((item) => item !== targetPt);
+      selectedIdx = Math.max(0, Math.min(selectedIdx, allPoints.length - 1));
+      if (allPoints.length === 0) {{
+        cancelDirections(true);
+      }}
+      renderMap(false, false);
+    }}
+
     async function deleteSelectedPin() {{
       const points = getFilteredPoints();
       if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) return;
@@ -1238,24 +1209,25 @@ def _render_map_html(
           body: JSON.stringify({{
             user_id: uidToSend,
             mode: MAP_MODE,
+            id: pt.id,
             pin_id: pt.id,
             lat: pt.lat,
             lon: pt.lon,
+            latitude: pt.lat,
+            longitude: pt.lon,
             timestamp: pt.timestamp
           }})
         }});
         const data = await resp.json().catch(() => ({{}}));
-        if (resp.ok && data.ok) {{
-          allPoints = allPoints.filter((item) => item !== pt);
-          selectedIdx = Math.max(0, Math.min(selectedIdx, allPoints.length - 1));
-          if (allPoints.length === 0) {{
-            cancelDirections(true);
-          }}
-          renderMap(false, false);
-          showToast(data.message || "បានលុប Pin");
+        const msgText = String(data.message || data.error || "");
+        const isNotFound = /not found|រកមិនឃើញ/i.test(msgText);
+
+        if ((resp.ok && data.ok) || isNotFound) {{
+          removePinFromLocalState(pt);
+          showToast(isNotFound ? "បានដក Pin ចេញពីផែនទី" : (data.message || "បានលុប Pin"));
         }} else {{
           if (btn) btn.disabled = false;
-          showToast(data.message || data.error || "មិនអាចលុប Pin បានទេ");
+          showToast(msgText || "មិនអាចលុប Pin បានទេ");
         }}
       }} catch (err) {{
         if (btn) btn.disabled = false;
@@ -1290,6 +1262,7 @@ def _render_map_html(
     }}
 
     renderMap(false, false);
+    startLiveUserArrow();
   </script>
 </body>
 </html>
