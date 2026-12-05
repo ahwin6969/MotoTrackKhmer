@@ -296,34 +296,6 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         conn.close()
 
 
-def delete_pin_from_db(pin_id: int) -> tuple[bool, int | None, int]:
-    """លុប Pin តាម id ចេញពី DB ហើយត្រឡប់ (ជោគជ័យ, user_id, ចំនួន Pin នៅសល់)។"""
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT user_id FROM locations WHERE id = ?", (pin_id,))
-        row = cursor.fetchone()
-        if not row:
-            return False, None, 0
-
-        target_user_id = int(row[0]) if row[0] is not None else None
-        cursor.execute("DELETE FROM locations WHERE id = ?", (pin_id,))
-        deleted_count = cursor.rowcount
-        conn.commit()
-
-        if deleted_count == 0 or target_user_id is None:
-            return False, target_user_id, 0
-
-        cursor.execute(
-            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
-            (target_user_id,),
-        )
-        remaining_pins = int(cursor.fetchone()[0])
-        return True, target_user_id, remaining_pins
-    finally:
-        conn.close()
-
-
 def get_users_summary_and_page(
     now: datetime, page: int = 1, page_size: int = 15
 ) -> tuple[dict[str, int], list[tuple[int, int, str, int]], int]:
@@ -601,19 +573,6 @@ def format_remaining_time(paid_until: datetime, now: datetime) -> str:
     return f"{remaining_hours} ម៉ោង"
 
 
-async def rebuild_user_map(user_id: int) -> None:
-    """បង្កើត HTML map របស់ user ឡើងវិញដោយប្រើ lock ដើម្បីការពារការសរសេរជាន់គ្នា។"""
-    if build_map is None:
-        return
-    async with _map_lock:
-        await asyncio.to_thread(
-            build_map,
-            user_id=user_id,
-            db_path=DB_PATH,
-            output_dir=MAPS_DIR,
-        )
-
-
 async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
     if not DB_PATH.exists():
         return False, f"រកមិនឃើញឯកសារ DB៖ {DB_PATH}"
@@ -661,67 +620,6 @@ def _background_backup_loop(interval_seconds: float) -> None:
                 scheduled_backup_job(None),
                 _bot_loop,
             )
-
-
-async def delete_pin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """សម្រាប់ Admin លុប Pin របស់ User ហើយ update ចំនួន Pin នៅសល់ និងផែនទី។"""
-    if not update.message or not update.effective_user:
-        return
-
-    if update.effective_user.id != ADMIN_USER_ID:
-        return
-
-    args = context.args or []
-    if len(args) != 1:
-        await update.message.reply_text(
-            "របៀបប្រើ៖ /deletepin <pin_id>",
-            protect_content=True,
-        )
-        return
-
-    try:
-        pin_id = int(args[0])
-    except ValueError:
-        await update.message.reply_text(
-            "pin_id ត្រូវជាលេខ។",
-            protect_content=True,
-        )
-        return
-
-    success, target_user_id, remaining_pins = delete_pin_from_db(pin_id)
-    if not success or target_user_id is None:
-        await update.message.reply_text(
-            f"❌ រកមិនឃើញ Pin ID #{pin_id} ក្នុង DB ទេ។",
-            protect_content=True,
-        )
-        return
-
-    try:
-        await rebuild_user_map(target_user_id)
-    except Exception as exc:
-        logger.warning("Failed to rebuild map for user %s after delete: %s", target_user_id, exc)
-
-    map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
-
-    await update.message.reply_text(
-        f"✅ បានលុប Pin ID #{pin_id} របស់ User <code>{target_user_id}</code> រួចរាល់។\n"
-        f"📍 Pin នៅសល់បច្ចុប្បន្ន៖ <b>{remaining_pins} Pin</b>",
-        parse_mode="HTML",
-        protect_content=True,
-    )
-
-    try:
-        await context.bot.send_message(
-            chat_id=target_user_id,
-            text=(
-                f"🗑️ Admin បានលុប Pin មួយចេញពីគណនីរបស់អ្នក។\n"
-                f"📍 Pin នៅសល់បច្ចុប្បន្ន៖ <b>{remaining_pins} Pin</b>\n"
-                f"🗺️ ផែនទីថ្មី៖ {map_url}"
-            ),
-            parse_mode="HTML",
-        )
-    except Exception as exc:
-        logger.warning("Failed to notify user %s after pin deletion: %s", target_user_id, exc)
 
 
 async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1134,72 +1032,90 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     protect_content=True,
                 )
         else:
-            await update.message.reply_text(
-                message,
-                protect_content=True,
-            )
+            await update.message.reply_text(message, protect_content=True)
         return
 
+    # រក្សាទុក Location
     total_pins = save_location_keep_history(user_id, lat, lon, now_str)
-    await rebuild_user_map(user_id)
-    await maybe_backup_after_location()
+
+    # បង្កើត Map HTML ដោយផ្គូផ្គង signature ជាមួយ export_map.py
+    if build_map is not None:
+        async with _map_lock:
+            try:
+                map_file = MAPS_DIR / f"map_{user_id}.html"
+                build_map(
+                    user_id=user_id,
+                    db_path=DB_PATH,
+                    output_path=map_file,
+                    output_dir=MAPS_DIR,
+                )
+            except Exception as exc:
+                logger.error("Failed to build map for user %s: %s", user_id, exc)
 
     map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
-    rem_text = format_remaining_time(paid_until, now) if paid_until else "មិនកំណត់"
+    rem_text = format_remaining_time(paid_until, now)
 
     await update.message.reply_text(
-        f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ! 📍 (Pin សរុប៖ {total_pins})\n"
+        f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ!📍 (Pin សរុប៖ {total_pins})\n"
         f"🕒 ម៉ោង៖ {now_str}\n"
         f"⏳ សុពលភាពនៅសល់៖ {rem_text}\n\n"
         f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
         protect_content=True,
     )
 
-
-def run_flask_app() -> None:
-    port = int(os.environ.get("PORT", "10000"))
-    flask_app.run(host="0.0.0.0", port=port, use_reloader=False)
+    await maybe_backup_after_location()
 
 
 def main() -> None:
     global _bot_loop
-
-    token = os.environ.get("BOT_TOKEN", "").strip()
+    token = os.environ.get("BOT_TOKEN")
     if not token:
-        raise RuntimeError("សូមកំណត់ BOT_TOKEN environment variable ជាមុនសិន។")
+        logger.error("No BOT_TOKEN provided in environment variables.")
+        return
 
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    MAPS_DIR.mkdir(parents=True, exist_ok=True)
-    auto_restore_db_if_empty(DB_PATH, SEED_DB_PATH, token)
+    # ១. ធានាថា DB ត្រូវបង្កើត និង Auto-restore បើទទេ
     init_db()
+    auto_restore_db_if_empty(DB_PATH, SEED_DB_PATH, token)
 
-    flask_thread = threading.Thread(target=run_flask_app, daemon=True)
-    flask_thread.start()
+    # ២. បង្កើត Telegram Application
+    application = ApplicationBuilder().token(token).build()
 
-    if AUTO_BACKUP_INTERVAL_HOURS > 0:
-        backup_thread = threading.Thread(
+    # Add Handlers
+    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("status", status_command))
+    application.add_handler(CommandHandler("approve", approve_command))
+    application.add_handler(CommandHandler("enable", enable_command))
+    application.add_handler(CommandHandler("disable", disable_command))
+    application.add_handler(CommandHandler("users", users_command))
+    application.add_handler(CommandHandler("user", user_info_command))
+    application.add_handler(CommandHandler("backup", backup_command))
+    application.add_handler(MessageHandler(filters.LOCATION, handle_location))
+
+    # ៣. រៀបចំ Background Backup Task
+    if application.job_queue:
+        application.job_queue.run_repeating(
+            scheduled_backup_job,
+            interval=AUTO_BACKUP_INTERVAL_HOURS * 3600,
+            first=300,
+        )
+    else:
+        t = threading.Thread(
             target=_background_backup_loop,
-            args=(AUTO_BACKUP_INTERVAL_HOURS * 3600.0,),
+            args=(AUTO_BACKUP_INTERVAL_HOURS * 3600,),
             daemon=True,
         )
-        backup_thread.start()
+        t.start()
 
-    app = ApplicationBuilder().token(token).build()
-    _bot_loop = asyncio.get_event_loop()
+    # ៤. រត់ Flask web server ក្នុង Background Thread សម្រាប់ render map លើ Render
+    port = int(os.environ.get("PORT", "10000"))
+    flask_thread = threading.Thread(
+        target=lambda: flask_app.run(host="0.0.0.0", port=port, use_reloader=False),
+        daemon=True,
+    )
+    flask_thread.start()
 
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("status", status_command))
-    app.add_handler(CommandHandler("approve", approve_command))
-    app.add_handler(CommandHandler("deletepin", delete_pin_command))
-    app.add_handler(CommandHandler("users", users_command))
-    app.add_handler(CommandHandler("user", user_info_command))
-    app.add_handler(CommandHandler("disable", disable_command))
-    app.add_handler(CommandHandler("enable", enable_command))
-    app.add_handler(CommandHandler("backup", backup_command))
-    app.add_handler(MessageHandler(filters.LOCATION, handle_location))
-
-    logger.info("MotoTrackKhmer bot started.")
-    app.run_polling(drop_pending_updates=True)
+    logger.info("Starting MotoTrackKhmer Bot...")
+    application.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
