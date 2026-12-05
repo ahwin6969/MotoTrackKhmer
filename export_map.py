@@ -117,7 +117,7 @@ def ensure_indexes(conn: sqlite3.Connection) -> None:
 
 
 def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str, Any]]:
-    """ទាញទិន្នន័យទីតាំងចាស់-ថ្មីរបស់ user ពី SQLite ដោយរក្សាលំដាប់ និងត្រងកូអរដោនេ។"""
+    """ទាញទិន្នន័យទីតាំងដែលនៅសល់របស់ user ពី SQLite ដោយរក្សាលំដាប់ និងត្រងកូអរដោនេ។"""
     if not db_path.exists():
         raise FileNotFoundError(f"រកមិនឃើញឯកសារមូលដ្ឋានទិន្នន័យ៖ {db_path}")
 
@@ -182,7 +182,7 @@ def _safe_json_for_script(data: Any) -> str:
 
 
 def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
-    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ជាមួយព្រួញទីតាំងផ្ទាល់ខ្លួន និង Directions ទៅ Pin។"""
+    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ជាមួយចំនួន Pin ដែលនៅសល់ update តាមទិន្នន័យ។"""
     title_target = f"User {user_id}" if user_id is not None else "All Riders"
     safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
     points_json = _safe_json_for_script(points)
@@ -512,7 +512,15 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       }} catch (_) {{}}
     }}
 
-    const hiddenPinKeys = loadHiddenSet();
+    // លុប key ណាដែលមិនមានក្នុង initialPoints ទៀត (បន្ទាប់ពី Admin លុប Pin ក្នុង DB)
+    const validKeys = new Set(
+      initialPoints.map((p, idx) =>
+        p.id !== null && p.id !== undefined ? `id_${{p.id}}` : `idx_${{idx}}_${{p.lat}}_${{p.lon}}`
+      )
+    );
+    const hiddenPinKeys = new Set([...loadHiddenSet()].filter(k => validKeys.has(k)));
+    saveHiddenSet(hiddenPinKeys);
+
     let selectedPinKey = null;
     let showRouteLine = true;
 
@@ -822,8 +830,8 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       const uniqueDates = [...dateCounts.keys()].sort().reverse();
 
       selectEl.innerHTML = [
-        `<option value="ALL">ថ្ងៃទាំងអស់ (នៅសល់ ${{unhidden.length}} Pin)</option>`,
-        ...uniqueDates.map(d => `<option value="${{escapeHtml(d)}}">${{escapeHtml(d)}} (${{dateCounts.get(d)}} Pin)</option>`)
+        `<option value="ALL">ថ្ងៃទាំងអស់ (Pin នៅសល់ ${{unhidden.length}})</option>`,
+        ...uniqueDates.map(d => `<option value="${{escapeHtml(d)}}">${{escapeHtml(d)}} (នៅសល់ ${{dateCounts.get(d)}} Pin)</option>`)
       ].join("");
 
       if ([...selectEl.options].some(opt => opt.value === prevValue)) {{
@@ -844,15 +852,15 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
       if (!pinSelect || !pinMeta || !deleteBtn || !countBadge) return;
 
-      countBadge.textContent = `Pin នៅសល់៖ ${{visibleItems.length}}`;
+      countBadge.textContent = `Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin`;
 
       if (visibleItems.length === 0) {{
-        pinSelect.innerHTML = `<option value="">-- គ្មាន Pin សម្រាប់ជ្រើស --</option>`;
-        pinMeta.textContent = "មិនមាន Pin ណាមួយកំពុងបង្ហាញលើផែនទីទេ។";
+        pinSelect.innerHTML = `<option value="">-- គ្មាន Pin នៅសល់ --</option>`;
+        pinMeta.textContent = "មិនមាន Pin ណាមួយនៅសល់លើផែនទីទេ (0 Pin)។";
         deleteBtn.disabled = true;
         if (dirBtn) dirBtn.disabled = true;
         if (statusNote) {{
-          statusNote.textContent = `លាក់បណ្តោះអាសន្នលើ Browser: ${{hiddenPinKeys.size}} Pin`;
+          statusNote.textContent = `Pin ក្នុង DB នៅសល់៖ ${{indexedPoints.length}} Pin | លាក់លើ Browser៖ ${{hiddenPinKeys.size}} Pin`;
         }}
         return;
       }}
@@ -883,6 +891,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         : "";
 
       pinMeta.innerHTML = `
+        <strong>Pin ដែលនៅសល់៖</strong> ${{visibleItems.length}} Pin<br/>
         <strong>ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}} | <strong>User:</strong> ${{escapeHtml(pt.user_id ?? "N/A")}}<br/>
         <strong>ម៉ោង:</strong> ${{escapeHtml(pt.timestamp || "N/A")}}<br/>
         <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}${{distText}}
@@ -895,7 +904,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       }}
 
       if (statusNote) {{
-        statusNote.textContent = `លាក់បណ្តោះអាសន្នលើ Browser: ${{hiddenPinKeys.size}} Pin (ទិន្នន័យក្នុង DB នៅដដែល)`;
+        statusNote.textContent = `Pin ក្នុង DB នៅសល់៖ ${{indexedPoints.length}} Pin | លាក់លើ Browser៖ ${{hiddenPinKeys.size}} Pin`;
       }}
     }}
 
@@ -930,10 +939,11 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         marker.bindPopup(
           `<div>
             <strong>${{escapeHtml(p.emoji)}} ${{escapeHtml(p.label)}}</strong><br/>
+            Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin<br/>
             ID Pin៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>
             ម៉ោង៖ ${{escapeHtml(p.timestamp || "N/A")}}<br/>
             ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}<br/>
-            ចំណុចទី៖ #${{idx + 1}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
+            ចំណុចទី៖ #${{idx + 1}}/${{visibleItems.length}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
           </div>`
         );
 
@@ -956,24 +966,24 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       wrapper.innerHTML = `
         <div class="top-controls">
           <button type="button" class="fit-btn" id="myLocBtn" title="ស្វែងរក និងតាមដានទីតាំងបច្ចុប្បន្នរបស់អ្នក">➤ ទីតាំងខ្ញុំ</button>
-          <button type="button" class="fit-btn" id="fitBoundsBtn" title="ពង្រីក/បង្រួមឱ្យឃើញ Pin ដែលបង្ហាញទាំងអស់">🎯 ផ្គូផ្គងផែនទី</button>
+          <button type="button" class="fit-btn" id="fitBoundsBtn" title="ពង្រីក/បង្រួមឱ្យឃើញ Pin ដែលនៅសល់ទាំងអស់">🎯 ផ្គូផ្គងផែនទី</button>
           <button type="button" class="setting-btn" id="toggleSettingBtn">⚙️ កំណត់</button>
         </div>
         <div class="settings-drawer" id="settingsDrawer">
           <div class="drawer-header">
-            <span>⚙️ កំណត់ & លាក់ Pin</span>
-            <span class="pin-badge" id="pinCountBadge">Pin នៅសល់៖ 0</span>
+            <span>⚙️ កំណត់ Pin</span>
+            <span class="pin-badge" id="pinCountBadge">Pin ដែលនៅសល់៖ 0 Pin</span>
           </div>
           <div class="drawer-row">
             <label for="dateFilter">ត្រងតាមថ្ងៃ</label>
-            <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់</option></select>
+            <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (Pin នៅសល់ ${{indexedPoints.length}})</option></select>
           </div>
           <label class="checkbox-row">
             <input type="checkbox" id="toggleRouteCheckbox" checked />
             <span>បង្ហាញបន្ទាត់ផ្លូវ (Route Line)</span>
           </label>
           <div class="drawer-row">
-            <label for="pinSelect">ជ្រើស Pin</label>
+            <label for="pinSelect">ជ្រើស Pin ដែលនៅសល់</label>
             <select id="pinSelect"></select>
           </div>
           <div class="pin-meta" id="pinMeta">កំពុងផ្ទុកទិន្នន័យ Pin...</div>
@@ -986,9 +996,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
             </div>
           </div>
           <div class="card-actions">
-            <button type="button" class="btn-delete" id="deletePinBtn">🗑️ លាក់ Pin</button>
-            <button type="button" class="btn-secondary" id="restorePinsBtn" title="បង្ហាញ Pin ដែលបានលាក់មកវិញ">↩️ យកមកវិញ</button>
-            <button type="button" class="btn-secondary" id="exportJsonBtn" title="ទាញយកទិន្នន័យ Pin ដែលកំពុងបង្ហាញ">💾 JSON</button>
+            <button type="button" class="btn-delete" id="deletePinBtn">🗑️ លាក់លើ Browser</button>
+            <button type="button" class="btn-secondary" id="restorePinsBtn" title="បង្ហាញ Pin ដែលបានលាក់លើ Browser មកវិញ">↩️ យកមកវិញ</button>
+            <button type="button" class="btn-secondary" id="exportJsonBtn" title="ទាញយកទិន្នន័យ Pin ដែលនៅសល់">💾 JSON</button>
           </div>
           <div class="status-note" id="statusNote"></div>
         </div>
