@@ -7,7 +7,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from flask import Flask, abort, send_from_directory
+from flask import Flask, abort, jsonify, request, send_from_directory
 from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -84,6 +84,7 @@ AUTO_RESTORE_ON_START = os.environ.get("AUTO_RESTORE_ON_START", "1").strip().low
 
 _backup_lock = asyncio.Lock()
 _map_lock = asyncio.Lock()
+_db_write_lock = threading.Lock()
 _new_pins_since_backup = 0
 _bot_loop: asyncio.AbstractEventLoop | None = None
 
@@ -91,25 +92,6 @@ MAP_FILE_PATTERN = re.compile(r"^map_\d+\.html$")
 
 # Initialize Flask App
 flask_app = Flask(__name__)
-
-
-@flask_app.route("/")
-def home():
-    return "MotoTrackKhmer Bot & Web Service is running!"
-
-
-@flask_app.route("/maps/<path:filename>")
-def serve_map(filename):
-    if not MAP_FILE_PATTERN.match(filename):
-        abort(404)
-    return send_from_directory(MAPS_DIR, filename)
-
-
-@flask_app.route("/<path:filename>")
-def serve_map_root(filename):
-    if not MAP_FILE_PATTERN.match(filename):
-        abort(404)
-    return send_from_directory(MAPS_DIR, filename)
 
 
 def kh_now() -> datetime:
@@ -121,6 +103,203 @@ def get_db_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.execute("PRAGMA busy_timeout=15000;")
     return conn
+
+
+def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
+    """ទាញចំនួន Pin ដែលនៅសល់ (មិនរាប់បញ្ចូល Pin ដែលបានលុប) និងកូអរដោនេចុងក្រោយរបស់ user_id។"""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (user_id,),
+        )
+        remaining_pins = int(cursor.fetchone()[0])
+
+        cursor.execute(
+            """
+            SELECT latitude, longitude
+            FROM locations
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (user_id,),
+        )
+        last_row = cursor.fetchone()
+        last_lat = float(last_row[0]) if last_row else None
+        last_lon = float(last_row[1]) if last_row else None
+        return remaining_pins, last_lat, last_lon
+    finally:
+        conn.close()
+
+
+def delete_single_pin_from_db(
+    user_id: int,
+    pin_id: int | None = None,
+    lat: float | None = None,
+    lon: float | None = None,
+    timestamp_str: str | None = None,
+) -> tuple[bool, int]:
+    """លុប Pin មួយជួរចេញពី table locations ក្នុង DB ហើយត្រឡប់ (បានលុបឬទេ, Pin ដែលនៅសល់)។"""
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            deleted = 0
+
+            if pin_id is not None:
+                cursor.execute(
+                    "DELETE FROM locations WHERE id = ? AND user_id = ?",
+                    (pin_id, user_id),
+                )
+                deleted = int(cursor.rowcount)
+
+            if deleted == 0 and lat is not None and lon is not None:
+                if timestamp_str:
+                    cursor.execute(
+                        """
+                        DELETE FROM locations
+                        WHERE id = (
+                            SELECT id FROM locations
+                            WHERE user_id = ?
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
+                              AND timestamp = ?
+                            ORDER BY id DESC
+                            LIMIT 1
+                        )
+                        """,
+                        (user_id, lat, lon, timestamp_str),
+                    )
+                    deleted = int(cursor.rowcount)
+
+                if deleted == 0:
+                    cursor.execute(
+                        """
+                        DELETE FROM locations
+                        WHERE id = (
+                            SELECT id FROM locations
+                            WHERE user_id = ?
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
+                            ORDER BY id DESC
+                            LIMIT 1
+                        )
+                        """,
+                        (user_id, lat, lon),
+                    )
+                    deleted = int(cursor.rowcount)
+
+            conn.commit()
+
+            cursor.execute(
+                "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+                (user_id,),
+            )
+            remaining_pins = int(cursor.fetchone()[0])
+            return deleted > 0, remaining_pins
+        finally:
+            conn.close()
+
+
+def rebuild_user_map_sync(user_id: int) -> None:
+    """បង្កើត/ធ្វើបច្ចុប្បន្នភាព Map HTML ផ្អែកលើ Pin ដែលនៅសល់ក្នុង DB (sync សម្រាប់ Flask)។"""
+    if build_map is None:
+        return
+    try:
+        map_file = MAPS_DIR / f"map_{user_id}.html"
+        build_map(
+            user_id=user_id,
+            db_path=DB_PATH,
+            output_path=map_file,
+            output_dir=MAPS_DIR,
+        )
+    except Exception as exc:
+        logger.error("Failed to rebuild map for user %s: %s", user_id, exc)
+
+
+@flask_app.route("/")
+def home():
+    return "MotoTrackKhmer Bot & Web Service is running!"
+
+
+@flask_app.route("/api/delete-pin", methods=["POST"])
+def api_delete_pin():
+    data = request.get_json(silent=True) or {}
+    raw_user_id = data.get("user_id")
+    raw_pin_id = data.get("pin_id")
+    raw_lat = data.get("lat")
+    raw_lon = data.get("lon")
+    timestamp_str = data.get("timestamp")
+
+    if raw_user_id is None:
+        return jsonify({"ok": False, "error": "missing user_id"}), 400
+
+    try:
+        target_user_id = int(raw_user_id)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "invalid user_id"}), 400
+
+    pin_id: int | None = None
+    if raw_pin_id is not None and str(raw_pin_id).strip() != "":
+        try:
+            pin_id = int(raw_pin_id)
+        except (TypeError, ValueError):
+            pin_id = None
+
+    lat: float | None = None
+    lon: float | None = None
+    if raw_lat is not None and raw_lon is not None:
+        try:
+            lat = float(raw_lat)
+            lon = float(raw_lon)
+        except (TypeError, ValueError):
+            lat = None
+            lon = None
+
+    ts_clean = str(timestamp_str).strip() if timestamp_str else None
+
+    deleted, remaining_pins = delete_single_pin_from_db(
+        user_id=target_user_id,
+        pin_id=pin_id,
+        lat=lat,
+        lon=lon,
+        timestamp_str=ts_clean,
+    )
+
+    if deleted:
+        rebuild_user_map_sync(target_user_id)
+
+    return jsonify(
+        {
+            "ok": deleted,
+            "deleted": deleted,
+            "user_id": target_user_id,
+            "remaining_pins": remaining_pins,
+            "message": "បានលុប Pin ចេញពី Database និង Update Map រួចរាល់"
+            if deleted
+            else "រកមិនឃើញ Pin ក្នុង Database ដើម្បីលុបទេ",
+        }
+    ), (200 if deleted else 404)
+
+
+@flask_app.route("/maps/<path:filename>")
+def serve_map(filename):
+    if not MAP_FILE_PATTERN.match(filename):
+        abort(404)
+    resp = send_from_directory(MAPS_DIR, filename)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return resp
+
+
+@flask_app.route("/<path:filename>")
+def serve_map_root(filename):
+    if not MAP_FILE_PATTERN.match(filename):
+        abort(404)
+    resp = send_from_directory(MAPS_DIR, filename)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return resp
 
 
 def db_has_data(db_path: Path) -> bool:
@@ -240,26 +419,27 @@ def register_or_get_user(user_id: int, now: datetime) -> tuple[bool, bool, bool,
     """ចុះឈ្មោះ User ថ្មីដោយមិនទាន់បើកសិទ្ធិ (is_active=0, paid_until=now) រហូតដល់ Admin approve។"""
     now_text = now.strftime("%Y-%m-%d %H:%M:%S")
 
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            INSERT OR IGNORE INTO subscriptions (user_id, started_at, paid_until, is_active)
-            VALUES (?, ?, ?, 0)
-            """,
-            (user_id, now_text, now_text),
-        )
-        is_new_user = cursor.rowcount > 0
-        conn.commit()
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO subscriptions (user_id, started_at, paid_until, is_active)
+                VALUES (?, ?, ?, 0)
+                """,
+                (user_id, now_text, now_text),
+            )
+            is_new_user = cursor.rowcount > 0
+            conn.commit()
 
-        cursor.execute(
-            "SELECT paid_until, is_active FROM subscriptions WHERE user_id = ?",
-            (user_id,),
-        )
-        row = cursor.fetchone()
-    finally:
-        conn.close()
+            cursor.execute(
+                "SELECT paid_until, is_active FROM subscriptions WHERE user_id = ?",
+                (user_id,),
+            )
+            row = cursor.fetchone()
+        finally:
+            conn.close()
 
     if row is None:
         return is_new_user, False, False, now
@@ -270,49 +450,21 @@ def register_or_get_user(user_id: int, now: datetime) -> tuple[bool, bool, bool,
     return is_new_user, is_active, is_time_valid, actual_paid_until
 
 
-def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
-    """ទាញចំនួន Pin ដែលនៅសល់ (មិនរាប់បញ្ចូល Pin ដែលបានលុប) និងកូអរដោនេចុងក្រោយរបស់ user_id។"""
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
-            (user_id,),
-        )
-        remaining_pins = int(cursor.fetchone()[0])
-
-        cursor.execute(
-            """
-            SELECT latitude, longitude
-            FROM locations
-            WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (user_id,),
-        )
-        last_row = cursor.fetchone()
-        last_lat = float(last_row[0]) if last_row else None
-        last_lon = float(last_row[1]) if last_row else None
-        return remaining_pins, last_lat, last_lon
-    finally:
-        conn.close()
-
-
 def delete_user_pins(user_id: int) -> int:
     """លុប Pin ទាំងអស់របស់ user_id ពី DB ហើយត្រឡប់ចំនួន Pin ដែលបានលុប។"""
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "DELETE FROM locations WHERE user_id = ?",
-            (user_id,),
-        )
-        deleted_count = int(cursor.rowcount)
-        conn.commit()
-        return deleted_count
-    finally:
-        conn.close()
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "DELETE FROM locations WHERE user_id = ?",
+                (user_id,),
+            )
+            deleted_count = int(cursor.rowcount)
+            conn.commit()
+            return deleted_count
+        finally:
+            conn.close()
 
 
 async def rebuild_user_map(user_id: int) -> None:
@@ -486,92 +638,94 @@ def set_user_active_status(
 ) -> tuple[bool, datetime]:
     is_active_val = 1 if active else 0
 
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT paid_until FROM subscriptions WHERE user_id = ?",
-            (target_user_id,),
-        )
-        row = cursor.fetchone()
-
-        if row is None:
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
             cursor.execute(
-                """
-                INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    target_user_id,
-                    now.strftime("%Y-%m-%d %H:%M:%S"),
-                    now.strftime("%Y-%m-%d %H:%M:%S"),
-                    is_active_val,
-                ),
+                "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+                (target_user_id,),
             )
-            paid_until = now
-        else:
-            paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-            cursor.execute(
-                """
-                UPDATE subscriptions
-                SET is_active = ?
-                WHERE user_id = ?
-                """,
-                (is_active_val, target_user_id),
-            )
+            row = cursor.fetchone()
 
-        conn.commit()
-    finally:
-        conn.close()
+            if row is None:
+                cursor.execute(
+                    """
+                    INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        target_user_id,
+                        now.strftime("%Y-%m-%d %H:%M:%S"),
+                        now.strftime("%Y-%m-%d %H:%M:%S"),
+                        is_active_val,
+                    ),
+                )
+                paid_until = now
+            else:
+                paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+                cursor.execute(
+                    """
+                    UPDATE subscriptions
+                    SET is_active = ?
+                    WHERE user_id = ?
+                    """,
+                    (is_active_val, target_user_id),
+                )
+
+            conn.commit()
+        finally:
+            conn.close()
 
     return active, paid_until
 
 
 def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> datetime:
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT paid_until FROM subscriptions WHERE user_id = ?",
-            (target_user_id,),
-        )
-        row = cursor.fetchone()
-
-        if row is None:
-            base_time = now
-            started_at = now
-        else:
-            current_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-            base_time = current_until if current_until > now else now
-            started_at = None
-
-        new_paid_until = base_time + timedelta(days=days)
-
-        if started_at is not None:
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
             cursor.execute(
-                """
-                INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
-                VALUES (?, ?, ?, 1)
-                """,
-                (
-                    target_user_id,
-                    started_at.strftime("%Y-%m-%d %H:%M:%S"),
-                    new_paid_until.strftime("%Y-%m-%d %H:%M:%S"),
-                ),
+                "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+                (target_user_id,),
             )
-        else:
-            cursor.execute(
-                """
-                UPDATE subscriptions
-                SET paid_until = ?, is_active = 1
-                WHERE user_id = ?
-                """,
-                (new_paid_until.strftime("%Y-%m-%d %H:%M:%S"), target_user_id),
-            )
+            row = cursor.fetchone()
 
-        conn.commit()
-    finally:
-        conn.close()
+            if row is None:
+                base_time = now
+                started_at = now
+            else:
+                current_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+                base_time = current_until if current_until > now else now
+                started_at = None
+
+            new_paid_until = base_time + timedelta(days=days)
+
+            if started_at is not None:
+                cursor.execute(
+                    """
+                    INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
+                    VALUES (?, ?, ?, 1)
+                    """,
+                    (
+                        target_user_id,
+                        started_at.strftime("%Y-%m-%d %H:%M:%S"),
+                        new_paid_until.strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE subscriptions
+                    SET paid_until = ?, is_active = 1
+                    WHERE user_id = ?
+                    """,
+                    (new_paid_until.strftime("%Y-%m-%d %H:%M:%S"), target_user_id),
+                )
+
+            conn.commit()
+        finally:
+            conn.close()
 
     return new_paid_until
 
@@ -579,25 +733,26 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
 def save_location_keep_history(
     user_id: int, lat: float, lon: float, timestamp_str: str
 ) -> int:
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO locations (user_id, latitude, longitude, timestamp)
-            VALUES (?, ?, ?, ?)
-            """,
-            (user_id, lat, lon, timestamp_str),
-        )
-        cursor.execute(
-            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
-            (user_id,),
-        )
-        remaining_pins = int(cursor.fetchone()[0])
-        conn.commit()
-        return remaining_pins
-    finally:
-        conn.close()
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO locations (user_id, latitude, longitude, timestamp)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, lat, lon, timestamp_str),
+            )
+            cursor.execute(
+                "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+                (user_id,),
+            )
+            remaining_pins = int(cursor.fetchone()[0])
+            conn.commit()
+            return remaining_pins
+        finally:
+            conn.close()
 
 
 def format_remaining_time(paid_until: datetime, now: datetime) -> str:
@@ -1111,10 +1266,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.message.reply_text(message, protect_content=True)
         return
 
-    # រក្សាទុក Location ហើយរាប់តែ Pin ដែលនៅសល់ក្នុង DB
     remaining_pins = save_location_keep_history(user_id, lat, lon, now_str)
-
-    # បង្កើត Map HTML ថ្មីពី DB
     await rebuild_user_map(user_id)
 
     map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
@@ -1138,14 +1290,11 @@ def main() -> None:
         logger.error("No BOT_TOKEN provided in environment variables.")
         return
 
-    # ១. ធានាថា DB ត្រូវបង្កើត និង Auto-restore បើទទេ
     init_db()
     auto_restore_db_if_empty(DB_PATH, SEED_DB_PATH, token)
 
-    # ២. បង្កើត Telegram Application
     application = ApplicationBuilder().token(token).build()
 
-    # Add Handlers
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CommandHandler("clear_pins", clear_pins_command))
@@ -1157,7 +1306,6 @@ def main() -> None:
     application.add_handler(CommandHandler("backup", backup_command))
     application.add_handler(MessageHandler(filters.LOCATION, handle_location))
 
-    # ៣. រៀបចំ Background Backup Task
     if application.job_queue:
         application.job_queue.run_repeating(
             scheduled_backup_job,
@@ -1172,7 +1320,6 @@ def main() -> None:
         )
         t.start()
 
-    # ៤. រត់ Flask web server ក្នុង Background Thread សម្រាប់ render map លើ Render
     port = int(os.environ.get("PORT", "10000"))
     flask_thread = threading.Thread(
         target=lambda: flask_app.run(host="0.0.0.0", port=port, use_reloader=False),
