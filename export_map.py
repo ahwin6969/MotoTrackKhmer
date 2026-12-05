@@ -121,19 +121,35 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
     if not db_path.exists():
         raise FileNotFoundError(f"រកមិនឃើញឯកសារមូលដ្ឋានទិន្នន័យ៖ {db_path}")
 
-    query = """
-        SELECT id, user_id, latitude, longitude, timestamp
-        FROM locations
-    """
-    params: list[Any] = []
-    if user_id is not None:
-        query += " WHERE user_id = ?"
-        params.append(user_id)
-    query += " ORDER BY id ASC"
-
     with sqlite3.connect(db_path, timeout=30.0) as conn:
         conn.row_factory = sqlite3.Row
         ensure_indexes(conn)
+
+        columns = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(locations)").fetchall()
+        }
+        has_is_deleted = "is_deleted" in columns
+
+        query = """
+            SELECT id, user_id, latitude, longitude, timestamp
+            FROM locations
+        """
+        conditions: list[str] = []
+        params: list[Any] = []
+
+        if has_is_deleted:
+            conditions.append("COALESCE(is_deleted, 0) = 0")
+
+        if user_id is not None:
+            conditions.append("user_id = ?")
+            params.append(user_id)
+
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+
+        query += " ORDER BY id ASC"
+
         cursor = conn.cursor()
         cursor.execute(query, params)
         rows = cursor.fetchall()
@@ -1218,3 +1234,6 @@ if __name__ == "__main__":
         output_dir=args.out_dir,
     )
     print(f"បានបង្កើតផែនទីដោយជោគជ័យ៖ {generated}")
+```[cite: 4]
+
+**របៀបផ្ទៀងផ្ទាត់ (Verification):** រក្សាទុកកូដនេះជា `export_map.py` នៅក្នុង folder ដូចគ្នានឹង `bot.py` រួចសាកល្បងលុប Pin ដោយប្រើ `/deletepin <pin_id>` ហើយបើក `map_<user_id>.html` ដើម្បីផ្ទៀងផ្ទាត់ថា Pin ដែលលុបហើយមិនបង្ហាញឡើងវិញ[cite: 4]។
