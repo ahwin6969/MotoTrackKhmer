@@ -485,8 +485,10 @@ def delete_user_pins(user_id: int) -> int:
 
 def rebuild_user_map_sync(user_id: int) -> None:
     if build_map is None:
+        logger.error("build_map is not available; cannot rebuild map for user %s", user_id)
         return
     try:
+        MAPS_DIR.mkdir(parents=True, exist_ok=True)
         map_file = MAPS_DIR / f"map_{user_id}.html"
         build_map(
             user_id=user_id,
@@ -494,15 +496,17 @@ def rebuild_user_map_sync(user_id: int) -> None:
             output_path=map_file,
             output_dir=MAPS_DIR,
         )
-    except Exception as exc:
-        logger.error("Failed to rebuild map for user %s: %s", user_id, exc)
+    except Exception:
+        logger.exception("Failed to rebuild map for user %s", user_id)
 
 
 async def rebuild_user_map(user_id: int) -> None:
     if build_map is None:
+        logger.error("build_map is not available; cannot rebuild map for user %s", user_id)
         return
     async with _map_lock:
         try:
+            MAPS_DIR.mkdir(parents=True, exist_ok=True)
             map_file = MAPS_DIR / f"map_{user_id}.html"
             await asyncio.to_thread(
                 build_map,
@@ -511,8 +515,8 @@ async def rebuild_user_map(user_id: int) -> None:
                 output_path=map_file,
                 output_dir=MAPS_DIR,
             )
-        except Exception as exc:
-            logger.error("Failed to build map for user %s: %s", user_id, exc)
+        except Exception:
+            logger.exception("Failed to build map for user %s", user_id)
 
 
 def rebuild_preview_map_sync(target_user_id: int) -> None:
@@ -556,6 +560,7 @@ def rebuild_preview_map_sync(target_user_id: int) -> None:
             conn.close()
 
     try:
+        MAPS_DIR.mkdir(parents=True, exist_ok=True)
         preview_file = MAPS_DIR / f"map_preview_{target_user_id}.html"
         build_map(
             user_id=temp_draft_uid,
