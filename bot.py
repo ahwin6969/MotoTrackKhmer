@@ -32,12 +32,15 @@ except Exception as exc:
     )
 
 try:
-    from export_map import build_map
-except Exception as exc:
-    build_map = None
-    logging.getLogger("MotoTrackKhmer").warning(
-        "export_map import issue: %s", exc
-    )
+    from map import build_map
+except Exception:
+    try:
+        from export_map import build_map
+    except Exception as exc:
+        build_map = None
+        logging.getLogger("MotoTrackKhmer").warning(
+            "map/export_map import issue: %s", exc
+        )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -297,7 +300,7 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
 
 
 def delete_user_pins(user_id: int) -> int:
-    """លុប Pin ទាំងអស់របស់ user_id ហើយត្រឡប់ចំនួន Pin ដែលបានលុប។"""
+    """លុប Pin ទាំងអស់របស់ user_id ពី DB ហើយត្រឡប់ចំនួន Pin ដែលបានលុប។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -842,10 +845,11 @@ async def clear_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     remaining_pins, _, _ = get_user_location_stats(target_user_id)
     await rebuild_user_map(target_user_id)
 
+    map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
     await update.message.reply_text(
         f"🗑️ បានលុប Pin ចំនួន {deleted_count} Pin រួចរាល់ (សម្រាប់ ID {target_user_id})។\n"
         f"📍 Pin ដែលនៅសល់បច្ចុប្បន្ន៖ {remaining_pins} Pin\n"
-        f"🗺️ ផែនទីត្រូវបាន Update តាម Pin ដែលនៅសល់។",
+        f"🗺️ ផែនទីត្រូវបាន Update តាម Pin ដែលនៅសល់៖ {map_url}",
         protect_content=True,
     )
 
@@ -1110,7 +1114,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # រក្សាទុក Location ហើយរាប់តែ Pin ដែលនៅសល់ក្នុង DB
     remaining_pins = save_location_keep_history(user_id, lat, lon, now_str)
 
-    # បង្កើត Map HTML ដោយផ្គូផ្គង signature ជាមួយ export_map.py
+    # បង្កើត Map HTML ថ្មីពី DB
     await rebuild_user_map(user_id)
 
     map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
