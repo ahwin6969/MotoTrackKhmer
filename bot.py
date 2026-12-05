@@ -101,7 +101,6 @@ flask_app = Flask(__name__)
 
 
 def kh_now() -> datetime:
-    """ត្រឡប់ម៉ោងបច្ចុប្បន្ននៅកម្ពុជា (UTC+7) ជា naive datetime។"""
     return datetime.now(timezone.utc).astimezone(KH_TZ).replace(tzinfo=None)
 
 
@@ -252,11 +251,6 @@ async def rebuild_user_map(user_id: int) -> None:
             )
         except Exception as exc:
             logger.error("Failed to build map for user %s: %s", user_id, exc)
-
-
-def _schedule_async_on_bot_loop(coro) -> None:
-    if _bot_loop and not _bot_loop.is_closed():
-        asyncio.run_coroutine_threadsafe(coro, _bot_loop)
 
 
 @flask_app.route("/")
@@ -837,7 +831,6 @@ async def notify_admin(text: str, reply_markup: InlineKeyboardMarkup | None = No
 
 
 async def check_and_send_expiry_reminders(context: ContextTypes.DEFAULT_TYPE | None = None) -> None:
-    """ផ្ញើសាររំលឹកទៅ User មុនថ្ងៃផុតកំណត់ (តាម EXPIRY_REMINDER_HOURS)។"""
     if _bot_app is None:
         return
 
@@ -1479,8 +1472,13 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await maybe_backup_after_location()
 
 
+async def _on_post_init(application) -> None:
+    global _bot_loop
+    _bot_loop = asyncio.get_running_loop()
+
+
 def main() -> None:
-    global _bot_app, _bot_loop
+    global _bot_app
     token = os.environ.get("BOT_TOKEN")
     if not token:
         logger.error("No BOT_TOKEN provided in environment variables.")
@@ -1489,7 +1487,12 @@ def main() -> None:
     init_db()
     auto_restore_db_if_empty(DB_PATH, SEED_DB_PATH, token)
 
-    application = ApplicationBuilder().token(token).build()
+    application = (
+        ApplicationBuilder()
+        .token(token)
+        .post_init(_on_post_init)
+        .build()
+    )
     _bot_app = application
 
     application.add_handler(CommandHandler("start", start_command))
@@ -1526,7 +1529,6 @@ def main() -> None:
     flask_thread.start()
 
     logger.info("Starting MotoTrackKhmer Bot...")
-    _bot_loop = asyncio.get_event_loop()
     application.run_polling(drop_pending_updates=True)
 
 
