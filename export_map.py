@@ -104,6 +104,11 @@ def ensure_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=15000;")
+
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(locations)").fetchall()}
+    if "note" not in columns:
+        conn.execute("ALTER TABLE locations ADD COLUMN note TEXT DEFAULT ''")
+
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_locations_user_id ON locations(user_id)"
     )
@@ -117,19 +122,22 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
     if not db_path.exists():
         raise FileNotFoundError(f"រកមិនឃើញឯកសារមូលដ្ឋានទិន្នន័យ៖ {db_path}")
 
-    query = """
-        SELECT id, user_id, latitude, longitude, timestamp
-        FROM locations
-    """
-    params: list[Any] = []
-    if user_id is not None:
-        query += " WHERE user_id = ?"
-        params.append(user_id)
-    query += " ORDER BY id ASC"
-
     with sqlite3.connect(db_path, timeout=30.0) as conn:
         conn.row_factory = sqlite3.Row
         ensure_indexes(conn)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(locations)").fetchall()}
+        note_select = "note" if "note" in columns else "'' AS note"
+
+        query = f"""
+            SELECT id, user_id, latitude, longitude, timestamp, {note_select}
+            FROM locations
+        """
+        params: list[Any] = []
+        if user_id is not None:
+            query += " WHERE user_id = ?"
+            params.append(user_id)
+        query += " ORDER BY id ASC"
+
         cursor = conn.cursor()
         cursor.execute(query, params)
         rows = cursor.fetchall()
@@ -156,6 +164,8 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
         )
         epoch_sec = dt.timestamp() if dt is not None else None
         period = classify_time_period(row["timestamp"])
+        note_val = str(row["note"] or "").strip()
+
         valid_points.append(
             {
                 "id": row["id"],
@@ -165,6 +175,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
                 "timestamp": formatted_ts,
                 "epoch": epoch_sec,
                 "date": date_str,
+                "note": note_val,
                 "label": period["label"],
                 "hex": period["hex"],
                 "emoji": period["emoji"],
@@ -307,7 +318,14 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       margin-bottom: 8px;
       font-size: 11.5px;
       color: #14532d;
-      line-height: 1.45;
+      line-height: 1.48;
+    }}
+    .fare-line {{
+      margin-top: 3px;
+      padding-top: 3px;
+      border-top: 1px dashed #86efac;
+      color: #065f46;
+      font-weight: 700;
     }}
     .drawer-row {{
       margin-bottom: 7px;
@@ -345,6 +363,17 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       line-height: 1.45;
       margin-bottom: 7px;
       color: #334155;
+    }}
+    .note-pill {{
+      display: inline-block;
+      margin-top: 3px;
+      background: #fef3c7;
+      color: #92400e;
+      border: 1px solid #fcd34d;
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-weight: 700;
+      font-size: 11.5px;
     }}
     .dir-box {{
       background: #eff6ff;
@@ -595,6 +624,38 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         .replace(/'/g, "&#39;");
     }}
 
+    function extractFareRiel(noteText) {{
+      const raw = String(noteText ?? "").trim();
+      if (!raw) return 0;
+
+      // ផ្តល់អាទិភាពដល់លេខដែលមានភ្ជាប់ ៛ ឬ រៀល
+      const rielMatch = raw.match(/(\d[\d,\s]*(?:\.\d+)?)\s*(?:៛|រៀល)/i);
+      if (rielMatch) {{
+        const num = parseFloat(rielMatch[1].replace(/[,\s]/g, ""));
+        return Number.isFinite(num) ? Math.round(num) : 0;
+      }}
+
+      // គាំទ្រទម្រង់ k ដូចជា 2k, 2.5k
+      const kMatch = raw.match(/(\d+(?:\.\d+)?)\s*k\b/i);
+      if (kMatch) {{
+        const num = parseFloat(kMatch[1]);
+        return Number.isFinite(num) ? Math.round(num * 1000) : 0;
+      }}
+
+      // ស្រង់លេខដំបូងដែលមានក្នុង note (ឧទាហរណ៍៖ 5000 ឬ 6,500)
+      const anyNumMatch = raw.match(/(\d[\d,]*)/);
+      if (anyNumMatch) {{
+        const num = parseInt(anyNumMatch[1].replace(/,/g, ""), 10);
+        return Number.isFinite(num) ? num : 0;
+      }}
+
+      return 0;
+    }}
+
+    function formatRiel(amount) {{
+      return `${{Math.round(Number(amount) || 0).toLocaleString("en-US")}}៛`;
+    }}
+
     function haversineKm(lat1, lon1, lat2, lon2) {{
       const R = 6371;
       const toRad = deg => (deg * Math.PI) / 180;
@@ -799,28 +860,49 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
     function computeJourneyStats(visibleItems) {{
       if (visibleItems.length === 0) {{
-        return {{ totalKm: 0, spanText: "0 នាទី", stopCount: 0 }};
+        return {{
+          totalKm: 0,
+          spanText: "0 នាទី",
+          stopCount: 0,
+          totalFare: 0,
+          notedCount: 0,
+          cumulativeFares: []
+        }};
       }}
       let totalKm = 0;
       let stopCount = 0;
-      for (let i = 1; i < visibleItems.length; i++) {{
-        const prev = visibleItems[i - 1].point;
+      let totalFare = 0;
+      let notedCount = 0;
+      const cumulativeFares = [];
+
+      for (let i = 0; i < visibleItems.length; i++) {{
         const curr = visibleItems[i].point;
-        const segKm = haversineKm(prev.lat, prev.lon, curr.lat, curr.lon);
-        totalKm += segKm;
-        if (segKm < 0.03 && typeof prev.epoch === "number" && typeof curr.epoch === "number") {{
-          if ((curr.epoch - prev.epoch) >= 900) {{
-            stopCount += 1;
+        const fare = extractFareRiel(curr.note);
+        if (curr.note) {{
+          notedCount += 1;
+        }}
+        totalFare += fare;
+        cumulativeFares.push(totalFare);
+
+        if (i > 0) {{
+          const prev = visibleItems[i - 1].point;
+          const segKm = haversineKm(prev.lat, prev.lon, curr.lat, curr.lon);
+          totalKm += segKm;
+          if (segKm < 0.03 && typeof prev.epoch === "number" && typeof curr.epoch === "number") {{
+            if ((curr.epoch - prev.epoch) >= 900) {{
+              stopCount += 1;
+            }}
           }}
         }}
       }}
+
       let spanText = "0 នាទី";
       const firstEpoch = visibleItems[0].point.epoch;
       const lastEpoch = visibleItems[visibleItems.length - 1].point.epoch;
       if (typeof firstEpoch === "number" && typeof lastEpoch === "number" && lastEpoch > firstEpoch) {{
         spanText = formatDurationSec(lastEpoch - firstEpoch);
       }}
-      return {{ totalKm, spanText, stopCount }};
+      return {{ totalKm, spanText, stopCount, totalFare, notedCount, cumulativeFares }};
     }}
 
     function getOrderedRemainingItems() {{
@@ -880,7 +962,8 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       if (statsCard) {{
         statsCard.innerHTML =
           `📏 <strong>ចម្ងាយ៖</strong> ${{formatDistance(stats.totalKm)}} · ⏱️ <strong>រយៈពេល៖</strong> ${{escapeHtml(stats.spanText)}}<br/>` +
-          `🛑 <strong>ឈប់ (≥15នាទី)៖</strong> ${{stats.stopCount}} កន្លែង`;
+          `🛑 <strong>ឈប់ (≥15នាទី)៖</strong> ${{stats.stopCount}} កន្លែង` +
+          `<div class="fare-line">💰 តម្លៃភ្ញៀវសរុប៖ ${{escapeHtml(formatRiel(stats.totalFare))}} (${{stats.notedCount}}/${{visibleItems.length}} Pin មាន Note)</div>`;
       }}
 
       if (clearAllBtn) {{
@@ -907,11 +990,12 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         .reverse()
         .map(item => {{
           const tsLabel = item.point.timestamp || "គ្មានម៉ោង";
+          const noteTag = item.point.note ? ` | 💵 ${{escapeHtml(item.point.note)}}` : "";
           const dbTag = showDbId && item.point.id !== null && item.point.id !== undefined
             ? ` (DB ID: ${{escapeHtml(item.point.id)}})`
             : "";
           const roleTag = item.seqNum === 1 ? " [ចាប់ផ្តើម]" : (item.seqNum === item.totalSeq ? " [ចុងក្រោយ]" : "");
-          return `<option value="${{escapeHtml(item.key)}}">លំដាប់ #${{item.seqNum}}/${{item.totalSeq}}${{dbTag}}${{roleTag}} | ${{escapeHtml(tsLabel)}}</option>`;
+          return `<option value="${{escapeHtml(item.key)}}">លំដាប់ #${{item.seqNum}}/${{item.totalSeq}}${{noteTag}}${{dbTag}}${{roleTag}} | ${{escapeHtml(tsLabel)}}</option>`;
         }})
         .join("");
 
@@ -919,8 +1003,12 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       deleteBtn.disabled = isMutatingPin;
       if (dirBtn) dirBtn.disabled = false;
 
-      const currentItem = visibleItems.find(item => item.key === selectedPinKey) || visibleItems[visibleItems.length - 1];
+      const currentIdx = visibleItems.findIndex(item => item.key === selectedPinKey);
+      const safeIdx = currentIdx >= 0 ? currentIdx : visibleItems.length - 1;
+      const currentItem = visibleItems[safeIdx];
       const pt = currentItem.point;
+      const pinFare = extractFareRiel(pt.note);
+      const cumFare = stats.cumulativeFares[safeIdx] ?? 0;
 
       const distText = userPos
         ? `<br/><strong>ចម្ងាយពីអ្នក៖</strong> ${{formatDistance(haversineKm(userPos.lat, userPos.lon, pt.lat, pt.lon))}}`
@@ -928,9 +1016,13 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       const dbIdLine = showDbId
         ? `<br/><strong>DB ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}}`
         : "";
+      const noteLine = pt.note
+        ? `<br/><span class="note-pill">💵 Note: ${{escapeHtml(pt.note)}} (${{escapeHtml(formatRiel(pinFare))}})</span>`
+        : `<br/><strong>Note:</strong> មិនទាន់កំណត់`;
+      const cumFareLine = `<br/><strong>បូកដល់ Pin #${{currentItem.seqNum}}៖</strong> ${{escapeHtml(formatRiel(cumFare))}}`;
 
       pinMeta.innerHTML = `
-        <strong>លំដាប់ Pin៖</strong> #${{currentItem.seqNum}} / ${{currentItem.totalSeq}} (នៅសល់៖ ${{visibleItems.length}} Pin)${{dbIdLine}}<br/>
+        <strong>លំដាប់ Pin៖</strong> #${{currentItem.seqNum}} / ${{currentItem.totalSeq}} (នៅសល់៖ ${{visibleItems.length}} Pin)${{dbIdLine}}${{noteLine}}${{cumFareLine}}<br/>
         <strong>ម៉ោង:</strong> ${{escapeHtml(pt.timestamp || "N/A")}}<br/>
         <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}${{distText}}
       `;
@@ -983,12 +1075,16 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         const dbIdPopup = showDbId
           ? `DB ID៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>`
           : "";
+        const notePopup = p.note
+          ? `💵 <strong>Note៖</strong> ${{escapeHtml(p.note)}}<br/>`
+          : "";
 
         marker.bindPopup(
           `<div>
             <strong>${{escapeHtml(p.emoji)}} ${{escapeHtml(p.label)}}</strong><br/>
             <strong>លំដាប់ Pin៖ #${{item.seqNum}} / ${{item.totalSeq}}${{badgeLabel}}</strong><br/>
             Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin<br/>
+            ${{notePopup}}
             ${{dbIdPopup}}
             ម៉ោង៖ ${{escapeHtml(p.timestamp || "N/A")}}<br/>
             ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}
