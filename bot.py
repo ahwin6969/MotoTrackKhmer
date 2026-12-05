@@ -563,6 +563,45 @@ def save_location_keep_history(
         conn.close()
 
 
+def delete_user_pins(target_user_id: int) -> tuple[int, int]:
+    """លុប pin ទាំងអស់របស់ target_user_id ហើយត្រឡប់ (deleted_count, remaining_pins)។"""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM locations WHERE user_id = ?",
+            (target_user_id,),
+        )
+        deleted_count = int(cursor.rowcount)
+        conn.commit()
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (target_user_id,),
+        )
+        remaining_pins = int(cursor.fetchone()[0])
+        return deleted_count, remaining_pins
+    finally:
+        conn.close()
+
+
+async def rebuild_user_map(target_user_id: int) -> None:
+    """បង្កើត Map HTML ឡើងវិញសម្រាប់ target_user_id បន្ទាប់ពីមានការផ្លាស់ប្តូរ Pin។"""
+    if build_map is None:
+        return
+    async with _map_lock:
+        try:
+            map_file = MAPS_DIR / f"map_{target_user_id}.html"
+            await asyncio.to_thread(
+                build_map,
+                user_id=target_user_id,
+                db_path=DB_PATH,
+                output_path=map_file,
+                output_dir=MAPS_DIR,
+            )
+        except Exception as exc:
+            logger.error("Failed to build map for user %s: %s", target_user_id, exc)
+
+
 def format_remaining_time(paid_until: datetime, now: datetime) -> str:
     remaining = paid_until - now
     total_seconds = max(0, int(remaining.total_seconds()))
@@ -622,6 +661,11 @@ def _background_backup_loop(interval_seconds: float) -> None:
             )
 
 
+async def post_init(application) -> None:
+    global _bot_loop
+    _bot_loop = asyncio.get_running_loop()
+
+
 async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
@@ -636,6 +680,41 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     ok, msg = await trigger_db_backup(reason="admin_command")
     await update.message.reply_text(
         f"✅ {msg}" if ok else f"❌ {msg}",
+        protect_content=True,
+    )
+
+
+async def delpin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    args = context.args or []
+    if len(args) != 1:
+        await update.message.reply_text(
+            "របៀបប្រើ៖ /delpin <user_id>",
+            protect_content=True,
+        )
+        return
+
+    try:
+        target_user_id = int(args[0])
+    except ValueError:
+        await update.message.reply_text(
+            "user_id ត្រូវជាលេខ។",
+            protect_content=True,
+        )
+        return
+
+    deleted_count, remaining_pins = delete_user_pins(target_user_id)
+    await rebuild_user_map(target_user_id)
+
+    await update.message.reply_text(
+        f"🗑️ បានលុប Pin របស់ User ID <code>{target_user_id}</code> រួចរាល់ (លុបបាន {deleted_count} Pin)។\n"
+        f"📍 Pin នៅសល់បច្ចុប្បន្ន៖ {remaining_pins} Pin",
+        parse_mode="HTML",
         protect_content=True,
     )
 
@@ -1038,19 +1117,8 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # រក្សាទុក Location
     total_pins = save_location_keep_history(user_id, lat, lon, now_str)
 
-    # បង្កើត Map HTML ដោយផ្គូផ្គង signature ជាមួយ export_map.py
-    if build_map is not None:
-        async with _map_lock:
-            try:
-                map_file = MAPS_DIR / f"map_{user_id}.html"
-                build_map(
-                    user_id=user_id,
-                    db_path=DB_PATH,
-                    output_path=map_file,
-                    output_dir=MAPS_DIR,
-                )
-            except Exception as exc:
-                logger.error("Failed to build map for user %s: %s", user_id, exc)
+    # បង្កើត Map HTML ឡើងវិញក្នុង thread ដើម្បីកុំឱ្យ block event loop
+    await rebuild_user_map(user_id)
 
     map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
     rem_text = format_remaining_time(paid_until, now)
@@ -1067,7 +1135,6 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 def main() -> None:
-    global _bot_loop
     token = os.environ.get("BOT_TOKEN")
     if not token:
         logger.error("No BOT_TOKEN provided in environment variables.")
@@ -1078,7 +1145,7 @@ def main() -> None:
     auto_restore_db_if_empty(DB_PATH, SEED_DB_PATH, token)
 
     # ២. បង្កើត Telegram Application
-    application = ApplicationBuilder().token(token).build()
+    application = ApplicationBuilder().token(token).post_init(post_init).build()
 
     # Add Handlers
     application.add_handler(CommandHandler("start", start_command))
@@ -1088,6 +1155,7 @@ def main() -> None:
     application.add_handler(CommandHandler("disable", disable_command))
     application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CommandHandler("user", user_info_command))
+    application.add_handler(CommandHandler("delpin", delpin_command))
     application.add_handler(CommandHandler("backup", backup_command))
     application.add_handler(MessageHandler(filters.LOCATION, handle_location))
 
