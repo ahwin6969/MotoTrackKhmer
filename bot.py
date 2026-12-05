@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from math import atan2, cos, radians, sin, sqrt
 import os
 import re
 import sqlite3
@@ -75,6 +76,11 @@ raw_admin_username = (
 ADMIN_USERNAME = (
     raw_admin_username if raw_admin_username.startswith("@") else f"@{raw_admin_username}"
 )
+
+PREMIUM_POOL_USER_ID = int(os.environ.get("PREMIUM_POOL_USER_ID", "9999990001"))
+SUPER_POOL_USER_ID = int(os.environ.get("SUPER_POOL_USER_ID", "9999990002"))
+DEFAULT_SEED_PINS = int(os.environ.get("DEFAULT_SEED_PINS", "50"))
+SUPER_SEED_PINS = int(os.environ.get("SUPER_SEED_PINS", "20"))
 
 KHQR_PATH = Path(os.environ.get("KHQR_PATH", "khqr.png"))
 KH_TZ = timezone(timedelta(hours=7))
@@ -289,6 +295,206 @@ async def rebuild_user_map(user_id: int) -> None:
             )
         except Exception as exc:
             logger.error("Failed to build map for user %s: %s", user_id, exc)
+
+
+def _dedupe_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r_km = 6371.0
+    dlat = radians(lat2 - lat1)
+    dlon = radians(lon2 - lon1)
+    a = (
+        sin(dlat / 2) ** 2
+        + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
+    )
+    return r_km * 2 * atan2(sqrt(a), sqrt(1 - a))
+
+
+def _extract_note_fare_riel(note_text: str | None) -> int | None:
+    raw = str(note_text or "").strip()
+    if not raw:
+        return None
+
+    riel_match = re.search(r"(\d[\d,\s]*(?:\.\d+)?)\s*(?:៛|រៀល)", raw, re.IGNORECASE)
+    if riel_match:
+        try:
+            return int(round(float(riel_match.group(1).replace(",", "").replace(" ", ""))))
+        except ValueError:
+            return None
+
+    k_match = re.search(r"(\d+(?:\.\d+)?)\s*k\b", raw, re.IGNORECASE)
+    if k_match:
+        try:
+            return int(round(float(k_match.group(1)) * 1000))
+        except ValueError:
+            return None
+
+    any_num_match = re.search(r"(\d[\d,]*)", raw)
+    if any_num_match:
+        try:
+            return int(any_num_match.group(1).replace(",", ""))
+        except ValueError:
+            return None
+
+    return None
+
+
+def collect_all_users_pins_to_pool(
+    min_gap_meters: float = 15.0,
+    only_with_note: bool = False,
+    min_fare_riel: int | None = None,
+    max_fare_riel: int | None = None,
+    pool_user_id: int = PREMIUM_POOL_USER_ID,
+) -> tuple[int, int]:
+    min_gap_km = max(0.0, min_gap_meters) / 1000.0
+
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("PRAGMA table_info(locations)")
+            cols = {row[1] for row in cursor.fetchall()}
+            has_note = "note" in cols
+
+            if has_note:
+                query = """
+                    SELECT latitude, longitude, timestamp, note
+                    FROM locations
+                    WHERE user_id IS NOT NULL AND user_id NOT IN (?, ?)
+                """
+            else:
+                query = """
+                    SELECT latitude, longitude, timestamp, '' AS note
+                    FROM locations
+                    WHERE user_id IS NOT NULL AND user_id NOT IN (?, ?)
+                """
+
+            if has_note and (
+                only_with_note or min_fare_riel is not None or max_fare_riel is not None
+            ):
+                query += " AND TRIM(COALESCE(note, '')) != ''"
+
+            query += " ORDER BY timestamp ASC, id ASC"
+            cursor.execute(query, (PREMIUM_POOL_USER_ID, SUPER_POOL_USER_ID))
+            rows = cursor.fetchall()
+
+            deduped: list[tuple[float, float, str, str]] = []
+            for lat_raw, lon_raw, ts_raw, note_raw in rows:
+                try:
+                    lat = float(lat_raw)
+                    lon = float(lon_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                    continue
+                if lat == 0.0 and lon == 0.0:
+                    continue
+
+                note_str = str(note_raw or "").strip()[:250]
+                if min_fare_riel is not None or max_fare_riel is not None:
+                    fare_val = _extract_note_fare_riel(note_str)
+                    if fare_val is None:
+                        continue
+                    if min_fare_riel is not None and fare_val < min_fare_riel:
+                        continue
+                    if max_fare_riel is not None and fare_val > max_fare_riel:
+                        continue
+
+                ts_str = str(ts_raw or kh_now().strftime("%Y-%m-%d %H:%M:%S"))
+
+                is_duplicate = False
+                if min_gap_km > 0:
+                    for prev_lat, prev_lon, _, _ in deduped:
+                        if _dedupe_distance_km(prev_lat, prev_lon, lat, lon) < min_gap_km:
+                            is_duplicate = True
+                            break
+
+                if not is_duplicate:
+                    deduped.append((lat, lon, ts_str, note_str))
+
+            cursor.execute(
+                "DELETE FROM locations WHERE user_id = ?",
+                (pool_user_id,),
+            )
+
+            for lat, lon, ts_str, note_str in deduped:
+                if has_note:
+                    cursor.execute(
+                        """
+                        INSERT INTO locations (user_id, latitude, longitude, timestamp, note)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (pool_user_id, lat, lon, ts_str, note_str),
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        INSERT INTO locations (user_id, latitude, longitude, timestamp)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (pool_user_id, lat, lon, ts_str),
+                    )
+
+            conn.commit()
+            return len(rows), len(deduped)
+        finally:
+            conn.close()
+
+
+def seed_pool_pins_to_user(
+    target_user_id: int,
+    limit: int | None = None,
+    pool_user_id: int = PREMIUM_POOL_USER_ID,
+) -> int:
+    now_str = kh_now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("PRAGMA table_info(locations)")
+            cols = {row[1] for row in cursor.fetchall()}
+            has_note = "note" in cols
+
+            sql = """
+                SELECT latitude, longitude, timestamp, {note_col}
+                FROM locations
+                WHERE user_id = ?
+                ORDER BY id ASC
+            """.format(note_col="note" if has_note else "''")
+            params: list[object] = [pool_user_id]
+
+            if limit is not None and limit > 0:
+                sql += " LIMIT ?"
+                params.append(limit)
+
+            cursor.execute(sql, params)
+            pool_rows = cursor.fetchall()
+
+            inserted = 0
+            for lat, lon, ts_str, note_str in pool_rows:
+                clean_ts = str(ts_str or now_str)
+                clean_note = str(note_str or "").strip()[:250]
+                if has_note:
+                    cursor.execute(
+                        """
+                        INSERT INTO locations (user_id, latitude, longitude, timestamp, note)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (target_user_id, float(lat), float(lon), clean_ts, clean_note),
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        INSERT INTO locations (user_id, latitude, longitude, timestamp)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (target_user_id, float(lat), float(lon), clean_ts),
+                    )
+                inserted += 1
+
+            conn.commit()
+            return inserted
+        finally:
+            conn.close()
 
 
 @flask_app.route("/")
@@ -847,6 +1053,18 @@ def build_admin_user_keyboard(target_user_id: int, is_active: bool) -> InlineKey
                 InlineKeyboardButton("➕ 30 ថ្ងៃ", callback_data=f"adm:add30:{target_user_id}"),
             ],
             [
+                InlineKeyboardButton(
+                    f"🎁➕ 30 ថ្ងៃ + {DEFAULT_SEED_PINS} Pin",
+                    callback_data=f"adm:seed30:{target_user_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    f"🎁⭐ 30 ថ្ងៃ + {SUPER_SEED_PINS} Super Pin",
+                    callback_data=f"adm:sseed30:{target_user_id}",
+                ),
+            ],
+            [
                 toggle_btn,
                 InlineKeyboardButton("🗺️ Rebuild Map", callback_data=f"adm:map:{target_user_id}"),
             ],
@@ -1092,6 +1310,98 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
         )
+    elif action == "seed30":
+        new_until = grant_subscription_days(target_user_id, 30, now)
+        added = await asyncio.to_thread(
+            seed_pool_pins_to_user, target_user_id, DEFAULT_SEED_PINS, PREMIUM_POOL_USER_ID
+        )
+        await rebuild_user_map(target_user_id)
+        rem, _, _ = get_user_location_stats(target_user_id)
+        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+
+        user_notified = False
+        try:
+            await context.bot.send_message(
+                chat_id=target_user_id,
+                text=(
+                    f"🎁🎉 <b>កញ្ចប់ Premium របស់អ្នកត្រូវបានបើកដំណើរការ!</b>\n"
+                    f"• ថែមសុពលភាព៖ <b>30 ថ្ងៃ</b> (ដល់ <code>{new_until:%Y-%m-%d %H:%M}</code>)\n"
+                    f"• Pin ចាប់ផ្តើមដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
+                    f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}"
+                ),
+                parse_mode="HTML",
+                protect_content=True,
+            )
+            user_notified = True
+        except Exception as exc:
+            logger.warning(
+                "Could not notify seeded user %s: %s", target_user_id, exc
+            )
+
+        notify_status = (
+            "បានផ្ញើសារជូន User រួច"
+            if user_notified
+            else "មិនទាន់បានផ្ញើសារទៅ User (User ប្រហែលមិនទាន់ចុច /start)"
+        )
+
+        await query.answer(f"បានថែម 30 ថ្ងៃ និង +{added} Pin", show_alert=False)
+        await query.message.reply_text(
+            f"🎁✅ <b>បើកកញ្ចប់ 30 ថ្ងៃ + Seed Pin រួចរាល់</b>\n"
+            f"• User ID៖ <code>{target_user_id}</code>\n"
+            f"• សុពលភាពដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
+            f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
+            f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
+            f"🗺️ ផែនទីរបស់ User៖ {map_url}",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
+        )
+    elif action == "sseed30":
+        new_until = grant_subscription_days(target_user_id, 30, now)
+        added = await asyncio.to_thread(
+            seed_pool_pins_to_user, target_user_id, SUPER_SEED_PINS, SUPER_POOL_USER_ID
+        )
+        await rebuild_user_map(target_user_id)
+        rem, _, _ = get_user_location_stats(target_user_id)
+        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+
+        user_notified = False
+        try:
+            await context.bot.send_message(
+                chat_id=target_user_id,
+                text=(
+                    f"🎁⭐ <b>កញ្ចប់ Super Premium របស់អ្នកត្រូវបានបើកដំណើរការ!</b>\n"
+                    f"• ថែមសុពលភាព៖ <b>30 ថ្ងៃ</b> (ដល់ <code>{new_until:%Y-%m-%d %H:%M}</code>)\n"
+                    f"• Super Pin (≥4,000៛) ដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
+                    f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}"
+                ),
+                parse_mode="HTML",
+                protect_content=True,
+            )
+            user_notified = True
+        except Exception as exc:
+            logger.warning(
+                "Could not notify super-seeded user %s: %s", target_user_id, exc
+            )
+
+        notify_status = (
+            "បានផ្ញើសារជូន User រួច"
+            if user_notified
+            else "មិនទាន់បានផ្ញើសារទៅ User (User ប្រហែលមិនទាន់ចុច /start)"
+        )
+
+        await query.answer(f"បានថែម 30 ថ្ងៃ និង +{added} Super Pin", show_alert=False)
+        await query.message.reply_text(
+            f"🎁⭐✅ <b>បើកកញ្ចប់ 30 ថ្ងៃ + Super Pin រួចរាល់</b>\n"
+            f"• User ID៖ <code>{target_user_id}</code>\n"
+            f"• សុពលភាពដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
+            f"• Super Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
+            f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
+            f"🗺️ ផែនទីរបស់ User៖ {map_url}",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
+        )
     elif action == "on":
         _, paid_until = set_user_active_status(target_user_id, True, now)
         await query.answer("បានបើក Account", show_alert=False)
@@ -1125,6 +1435,129 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"🗑️ បានលុប Pin ចំនួន <b>{deleted} Pin</b> របស់ ID <code>{target_user_id}</code> (Pin នៅសល់៖ <b>0 Pin</b>)",
             parse_mode="HTML",
         )
+
+
+async def collect_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    only_noted = False
+    min_fare: int | None = None
+    max_fare: int | None = None
+    min_gap_m = 15.0
+    target_pool_id = PREMIUM_POOL_USER_ID
+    pack_label = "Premium ធម្មតា (1$ = 50 Pin)"
+
+    for arg in context.args or []:
+        low = arg.strip().lower()
+        if low in {"super", "super_premium", "sp"}:
+            target_pool_id = SUPER_POOL_USER_ID
+            pack_label = "Super Premium (1$ = 20 Pin)"
+            if min_fare is None:
+                min_fare = 4000
+        elif low in {"noted", "note", "has_note"}:
+            only_noted = True
+        elif low.startswith("min"):
+            num_part = re.sub(r"[^\d]", "", low)
+            if num_part:
+                min_fare = int(num_part)
+        elif low.startswith("max"):
+            num_part = re.sub(r"[^\d]", "", low)
+            if num_part:
+                max_fare = int(num_part)
+        else:
+            try:
+                min_gap_m = max(0.0, float(low))
+            except ValueError:
+                pass
+
+    raw_total, saved_count = await asyncio.to_thread(
+        collect_all_users_pins_to_pool,
+        min_gap_m,
+        only_noted,
+        min_fare,
+        max_fare,
+        target_pool_id,
+    )
+    await rebuild_user_map(target_pool_id)
+    pool_url = f"{MAP_BASE_URL}/maps/map_{target_pool_id}.html"
+
+    if min_fare is not None and max_fare is not None:
+        fare_filter_text = f"{min_fare:,}៛ – {max_fare:,}៛"
+    elif min_fare is not None:
+        fare_filter_text = f"≥ {min_fare:,}៛ ឡើងលើ"
+    elif max_fare is not None:
+        fare_filter_text = f"≤ {max_fare:,}៛ ចុះក្រោម"
+    else:
+        fare_filter_text = "គ្មានកំណត់តម្លៃ"
+
+    await update.message.reply_text(
+        f"📦 <b>ប្រមូល Pin សម្រាប់ {pack_label} រួចរាល់</b>\n"
+        f"• Pin ដើមដែលអានបាន៖ <b>{raw_total} Pin</b>\n"
+        f"• Pin ដែលរក្សាទុកក្នុង Pool (កាត់ជាន់ &lt;{min_gap_m:g}m)៖ <b>{saved_count} Pin</b>\n"
+        f"• តម្រងតម្លៃ Note៖ <b>{fare_filter_text}</b>\n"
+        f"🗺️ មើលផែនទីគំរូ៖ {pool_url}\n\n"
+        f"ប្រើ <code>/seed_user &lt;user_id&gt; {'20 super' if target_pool_id == SUPER_POOL_USER_ID else '50'}</code> ដើម្បីផ្ទេរទៅអតិថិជន។",
+        parse_mode="HTML",
+        protect_content=True,
+    )
+
+
+async def seed_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    args = context.args or []
+    if len(args) < 1:
+        await update.message.reply_text(
+            "របៀបប្រើ៖ /seed_user <user_id> [ចំនួន Pin] [super]",
+            protect_content=True,
+        )
+        return
+
+    try:
+        target_user_id = int(args[0])
+    except ValueError:
+        await update.message.reply_text("user_id ត្រូវជាលេខ។", protect_content=True)
+        return
+
+    use_super = any(a.strip().lower() in {"super", "super_premium", "sp"} for a in args[1:])
+    pool_id = SUPER_POOL_USER_ID if use_super else PREMIUM_POOL_USER_ID
+    default_limit = SUPER_SEED_PINS if use_super else DEFAULT_SEED_PINS
+
+    pin_limit: int | None = default_limit
+    for a in args[1:]:
+        low = a.strip().lower()
+        if low in {"super", "super_premium", "sp", "all"}:
+            if low == "all":
+                pin_limit = None
+            continue
+        try:
+            pin_limit = max(1, int(low))
+            break
+        except ValueError:
+            pass
+
+    register_or_get_user(target_user_id, kh_now())
+    added = await asyncio.to_thread(seed_pool_pins_to_user, target_user_id, pin_limit, pool_id)
+    await rebuild_user_map(target_user_id)
+    remaining_pins, _, _ = get_user_location_stats(target_user_id)
+    map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+    pack_name = "Super Premium (≥4,000៛)" if use_super else "Premium ធម្មតា"
+
+    await update.message.reply_text(
+        f"🎁 <b>ផ្ទេរ Pin {pack_name} ទៅ ID <code>{target_user_id}</code> រួចរាល់</b>\n"
+        f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b>\n"
+        f"• Pin សរុបដែល User កំពុងមាន៖ <b>{remaining_pins} Pin</b>\n"
+        f"🗺️ ផែនទីរបស់ User៖ {map_url}",
+        parse_mode="HTML",
+        reply_markup=build_admin_user_keyboard(target_user_id, True),
+        protect_content=True,
+    )
 
 
 async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1626,6 +2059,8 @@ def main() -> None:
     application.add_handler(CommandHandler("disable", disable_command))
     application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CommandHandler("user", user_info_command))
+    application.add_handler(CommandHandler("collect_pins", collect_pins_command))
+    application.add_handler(CommandHandler("seed_user", seed_user_command))
     application.add_handler(CommandHandler("backup", backup_command))
     application.add_handler(CallbackQueryHandler(note_callback_handler, pattern=r"^note:"))
     application.add_handler(CallbackQueryHandler(admin_callback_handler, pattern=r"^adm:"))
