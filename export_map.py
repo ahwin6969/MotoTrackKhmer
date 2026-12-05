@@ -516,12 +516,11 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     let selectedPinKey = null;
     let showRouteLine = true;
 
-    // ស្ថានភាពទីតាំងផ្ទាល់ខ្លួន & ទិសដៅព្រួញ
-    let userPos = null; // {{ lat, lon, heading }}
+    let userPos = null;
     let userMarker = null;
     let userAccuracyCircle = null;
     let followUserLocation = false;
-    let activeDirectionTarget = null; // point object
+    let activeDirectionTarget = null;
 
     const indexedPoints = initialPoints.map((p, idx) => ({{
       key: p.id !== null && p.id !== undefined ? `id_${{p.id}}` : `idx_${{idx}}_${{p.lat}}_${{p.lon}}`,
@@ -533,7 +532,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     const qLat = parseFloat(params.get("lat"));
     const qLon = parseFloat(params.get("lon"));
 
-    let defaultCenter = [11.5564, 104.9282]; // ភ្នំពេញ
+    let defaultCenter = [11.5564, 104.9282];
     let defaultZoom = 13;
 
     if (!Number.isNaN(qLat) && !Number.isNaN(qLon)) {{
@@ -603,7 +602,6 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       return `${{h}} ម៉ ${{m}} នាទី`;
     }}
 
-    // បង្កើតសញ្ញាព្រួញទីតាំងផ្ទាល់ខ្លួន (ព្រួញចង្អុលទៅលើ 0deg = ខាងជើង)
     const userArrowIcon = L.divIcon({{
       className: "",
       iconSize: [44, 44],
@@ -721,7 +719,6 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         const bounds = L.latLngBounds([[userPos.lat, userPos.lon], [targetPoint.lat, targetPoint.lon], ...latLngs]);
         map.fitBounds(bounds.pad(0.15), {{ maxZoom: 17 }});
       }} catch (_) {{
-        // Fallback បន្ទាត់ត្រង់បើគ្មានអ៊ីនធឺណិត ឬ OSRM មិនឆ្លើយតប
         const latLngs = [
           [userPos.lat, userPos.lon],
           [targetPoint.lat, targetPoint.lon]
@@ -825,8 +822,8 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       const uniqueDates = [...dateCounts.keys()].sort().reverse();
 
       selectEl.innerHTML = [
-        `<option value="ALL">ថ្ងៃទាំងអស់ (${{unhidden.length}})</option>`,
-        ...uniqueDates.map(d => `<option value="${{escapeHtml(d)}}">${{escapeHtml(d)}} (${{dateCounts.get(d)}})</option>`)
+        `<option value="ALL">ថ្ងៃទាំងអស់ (នៅសល់ ${{unhidden.length}} Pin)</option>`,
+        ...uniqueDates.map(d => `<option value="${{escapeHtml(d)}}">${{escapeHtml(d)}} (${{dateCounts.get(d)}} Pin)</option>`)
       ].join("");
 
       if ([...selectEl.options].some(opt => opt.value === prevValue)) {{
@@ -847,7 +844,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
       if (!pinSelect || !pinMeta || !deleteBtn || !countBadge) return;
 
-      countBadge.textContent = `បង្ហាញ ${{visibleItems.length}} Pin`;
+      countBadge.textContent = `Pin នៅសល់៖ ${{visibleItems.length}}`;
 
       if (visibleItems.length === 0) {{
         pinSelect.innerHTML = `<option value="">-- គ្មាន Pin សម្រាប់ជ្រើស --</option>`;
@@ -855,7 +852,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         deleteBtn.disabled = true;
         if (dirBtn) dirBtn.disabled = true;
         if (statusNote) {{
-          statusNote.textContent = `លាក់ក្នុង browser: ${{hiddenPinKeys.size}} Pin (ទិន្នន័យក្នុង DB នៅដដែល)`;
+          statusNote.textContent = `លាក់បណ្តោះអាសន្នលើ Browser: ${{hiddenPinKeys.size}} Pin`;
         }}
         return;
       }}
@@ -898,7 +895,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       }}
 
       if (statusNote) {{
-        statusNote.textContent = `លាក់ក្នុង browser: ${{hiddenPinKeys.size}} Pin (ទិន្នន័យក្នុង DB នៅដដែល)`;
+        statusNote.textContent = `លាក់បណ្តោះអាសន្នលើ Browser: ${{hiddenPinKeys.size}} Pin (ទិន្នន័យក្នុង DB នៅដដែល)`;
       }}
     }}
 
@@ -965,11 +962,11 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         <div class="settings-drawer" id="settingsDrawer">
           <div class="drawer-header">
             <span>⚙️ កំណត់ & លាក់ Pin</span>
-            <span class="pin-badge" id="pinCountBadge">បង្ហាញ 0 Pin</span>
+            <span class="pin-badge" id="pinCountBadge">Pin នៅសល់៖ 0</span>
           </div>
           <div class="drawer-row">
             <label for="dateFilter">ត្រងតាមថ្ងៃ</label>
-            <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (${{indexedPoints.length}})</option></select>
+            <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់</option></select>
           </div>
           <label class="checkbox-row">
             <input type="checkbox" id="toggleRouteCheckbox" checked />
