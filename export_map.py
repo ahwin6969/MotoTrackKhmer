@@ -18,7 +18,6 @@ CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
 
 
 def parse_cambodia_datetime(timestamp_value: Any) -> datetime | None:
-    """បំលែង timestamp ទៅជា datetime តាមម៉ោងកម្ពុជា (UTC+7)។"""
     if timestamp_value is None:
         return None
 
@@ -52,7 +51,6 @@ def parse_cambodia_datetime(timestamp_value: Any) -> datetime | None:
 
 
 def classify_time_period(timestamp_value: Any) -> dict[str, str]:
-    """កំណត់ពណ៌ និងស្លាកតាមម៉ោង (UTC+7) ពី timestamp របស់ទិន្នន័យ។"""
     dt = parse_cambodia_datetime(timestamp_value)
     if dt is None:
         return {
@@ -93,7 +91,6 @@ def classify_time_period(timestamp_value: Any) -> dict[str, str]:
 
 
 def ensure_indexes(conn: sqlite3.Connection) -> None:
-    """បង្កើត Index លើតារាង locations និងកំណត់ WAL mode ដើម្បីស្ថិតស្ថេរ និងលឿន។"""
     table_exists = conn.execute(
         """
         SELECT 1
@@ -117,7 +114,6 @@ def ensure_indexes(conn: sqlite3.Connection) -> None:
 
 
 def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str, Any]]:
-    """ទាញទិន្នន័យទីតាំងដែលនៅសល់របស់ user ពី SQLite ដោយរក្សាលំដាប់ និងត្រងកូអរដោនេ។"""
     if not db_path.exists():
         raise FileNotFoundError(f"រកមិនឃើញឯកសារមូលដ្ឋានទិន្នន័យ៖ {db_path}")
 
@@ -158,6 +154,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
             if dt is not None
             else str(row["timestamp"] or "")
         )
+        epoch_sec = dt.timestamp() if dt is not None else None
         period = classify_time_period(row["timestamp"])
         valid_points.append(
             {
@@ -166,6 +163,7 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
                 "lat": lat,
                 "lon": lon,
                 "timestamp": formatted_ts,
+                "epoch": epoch_sec,
                 "date": date_str,
                 "label": period["label"],
                 "hex": period["hex"],
@@ -177,12 +175,10 @@ def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str,
 
 
 def _safe_json_for_script(data: Any) -> str:
-    """ការពារការបិទ tag </script> ដោយចៃដន្យក្នុង JSON។"""
     return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
 
 
 def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
-    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ជាមួយលេខរៀងតាមលំដាប់ និងលុប Pin ក្នុង DB។"""
     title_target = f"User {user_id}" if user_id is not None else "All Riders"
     safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
     points_json = _safe_json_for_script(points)
@@ -257,10 +253,12 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       font-family: "Noto Sans Khmer", sans-serif;
       font-size: 12.5px;
       color: #111827;
-      width: 288px;
-      max-width: 88vw;
+      width: 298px;
+      max-width: 90vw;
       border-top: 3px solid #1e293b;
       margin-top: 6px;
+      max-height: 78vh;
+      overflow-y: auto;
     }}
     .settings-drawer.open {{
       display: block;
@@ -282,6 +280,16 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       font-size: 11.5px;
       font-weight: 700;
     }}
+    .stats-card {{
+      background: #f0fdf4;
+      border: 1px solid #bbf7d0;
+      border-radius: 8px;
+      padding: 7px 9px;
+      margin-bottom: 8px;
+      font-size: 11.8px;
+      color: #14532d;
+      line-height: 1.5;
+    }}
     .drawer-row {{
       margin-bottom: 8px;
     }}
@@ -297,7 +305,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       gap: 6px;
       font-size: 12px;
       font-weight: 600;
-      margin-bottom: 8px;
+      margin-bottom: 6px;
       cursor: pointer;
     }}
     .settings-drawer select {{
@@ -391,6 +399,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       display: flex;
       gap: 6px;
       flex-wrap: wrap;
+      margin-bottom: 6px;
     }}
     .btn-delete {{
       flex: 1;
@@ -411,6 +420,25 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       opacity: 0.45;
       cursor: not-allowed;
     }}
+    .btn-clear-all {{
+      width: 100%;
+      background: #fff1f2;
+      color: #be123c;
+      border: 1px solid #fda4af;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }}
+    .btn-clear-all:hover:not(:disabled) {{
+      background: #ffe4e6;
+    }}
+    .btn-clear-all:disabled {{
+      opacity: 0.45;
+      cursor: not-allowed;
+    }}
     .btn-secondary {{
       background: #f1f5f9;
       color: #1e293b;
@@ -425,7 +453,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       background: #e2e8f0;
     }}
     .status-note {{
-      margin-top: 7px;
+      margin-top: 6px;
       font-size: 11px;
       color: #475569;
       line-height: 1.4;
@@ -464,7 +492,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       border-radius: 8px;
       box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12.5px;
+      font-size: 12px;
       line-height: 1.55;
       color: #1f2937;
     }}
@@ -500,7 +528,8 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
     let selectedPinKey = null;
     let showRouteLine = true;
-    let isDeletingPin = false;
+    let showDbId = false;
+    let isMutatingPin = false;
 
     let userPos = null;
     let userMarker = null;
@@ -653,14 +682,12 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       directionLayer.clearLayers();
       const summaryEl = document.getElementById("dirSummary");
       const gmapsLink = document.getElementById("gmapsLink");
-      const targetLabel = seqNum ? `លំដាប់ #${{seqNum}}` : `ID #${{targetPoint.id ?? ""}}`;
+      const targetLabel = seqNum ? `លំដាប់ #${{seqNum}}` : `Pin`;
 
       if (gmapsLink) {{
-        if (userPos) {{
-          gmapsLink.href = `https://www.google.com/maps/dir/?api=1&origin=${{userPos.lat}},${{userPos.lon}}&destination=${{targetPoint.lat}},${{targetPoint.lon}}&travelmode=driving`;
-        }} else {{
-          gmapsLink.href = `https://www.google.com/maps/dir/?api=1&destination=${{targetPoint.lat}},${{targetPoint.lon}}&travelmode=driving`;
-        }}
+        gmapsLink.href = userPos
+          ? `https://www.google.com/maps/dir/?api=1&origin=${{userPos.lat}},${{userPos.lon}}&destination=${{targetPoint.lat}},${{targetPoint.lon}}&travelmode=driving`
+          : `https://www.google.com/maps/dir/?api=1&destination=${{targetPoint.lat}},${{targetPoint.lon}}&travelmode=driving`;
       }}
 
       if (!userPos) {{
@@ -671,7 +698,6 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       }}
 
       updateUserArrowRotation();
-
       if (summaryEl) {{
         summaryEl.textContent = "កំពុងគណនាផ្លូវទៅកាន់ Pin...";
       }}
@@ -694,7 +720,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         const distKm = (route.distance || 0) / 1000;
         const durSec = route.duration || ((distKm / 30) * 3600);
         if (summaryEl) {{
-          summaryEl.textContent = `ទៅ Pin ${{targetLabel}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(durSec)}}`;
+          summaryEl.textContent = `ទៅ ${{targetLabel}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(durSec)}}`;
         }}
 
         const bounds = L.latLngBounds([[userPos.lat, userPos.lon], [targetPoint.lat, targetPoint.lon], ...latLngs]);
@@ -714,7 +740,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         const distKm = haversineKm(userPos.lat, userPos.lon, targetPoint.lat, targetPoint.lon);
         const estSec = (distKm / 28) * 3600;
         if (summaryEl) {{
-          summaryEl.textContent = `បន្ទាត់ផ្ទាល់ទៅ Pin ${{targetLabel}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(estSec)}}`;
+          summaryEl.textContent = `បន្ទាត់ផ្ទាល់ទៅ ${{targetLabel}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(estSec)}}`;
         }}
       }}
     }}
@@ -730,12 +756,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     }}
 
     function startGeolocationTracking() {{
-      if (!("geolocation" in navigator)) {{
-        const note = document.getElementById("statusNote");
-        if (note) note.textContent = "Browser នេះមិនគាំទ្រ Geolocation ទេ។";
-        return;
-      }}
-
+      if (!("geolocation" in navigator)) return;
       navigator.geolocation.watchPosition(
         (pos) => {{
           userPos = {{
@@ -755,25 +776,32 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
           timeout: 15000
         }}
       );
+    }}
 
-      if (window.DeviceOrientationEvent) {{
-        window.addEventListener("deviceorientationabsolute", (e) => {{
-          if (!userPos) return;
-          if (typeof e.webkitCompassHeading === "number") {{
-            userPos.heading = e.webkitCompassHeading;
-          }} else if (typeof e.alpha === "number") {{
-            userPos.heading = (360 - e.alpha) % 360;
-          }}
-          updateUserArrowRotation();
-        }});
-        window.addEventListener("deviceorientation", (e) => {{
-          if (!userPos || (typeof userPos.heading === "number" && !Number.isNaN(userPos.heading))) return;
-          if (typeof e.webkitCompassHeading === "number") {{
-            userPos.heading = e.webkitCompassHeading;
-            updateUserArrowRotation();
-          }}
-        }});
+    function computeJourneyStats(visibleItems) {{
+      if (visibleItems.length === 0) {{
+        return {{ totalKm: 0, spanText: "0 នាទី", stopCount: 0 }};
       }}
+      let totalKm = 0;
+      let stopCount = 0;
+      for (let i = 1; i < visibleItems.length; i++) {{
+        const prev = visibleItems[i - 1].point;
+        const curr = visibleItems[i].point;
+        const segKm = haversineKm(prev.lat, prev.lon, curr.lat, curr.lon);
+        totalKm += segKm;
+        if (segKm < 0.03 && typeof prev.epoch === "number" && typeof curr.epoch === "number") {{
+          if ((curr.epoch - prev.epoch) >= 900) {{
+            stopCount += 1;
+          }}
+        }}
+      }}
+      let spanText = "0 នាទី";
+      const firstEpoch = visibleItems[0].point.epoch;
+      const lastEpoch = visibleItems[visibleItems.length - 1].point.epoch;
+      if (typeof firstEpoch === "number" && typeof lastEpoch === "number" && lastEpoch > firstEpoch) {{
+        spanText = formatDurationSec(lastEpoch - firstEpoch);
+      }}
+      return {{ totalKm, spanText, stopCount }};
     }}
 
     function getOrderedRemainingItems() {{
@@ -817,7 +845,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     function updateSettingsDrawer(visibleItems) {{
       const pinSelect = document.getElementById("pinSelect");
       const pinMeta = document.getElementById("pinMeta");
+      const statsCard = document.getElementById("statsCard");
       const deleteBtn = document.getElementById("deletePinBtn");
+      const clearAllBtn = document.getElementById("clearAllPinsBtn");
       const dirBtn = document.getElementById("startDirBtn");
       const gmapsLink = document.getElementById("gmapsLink");
       const countBadge = document.getElementById("pinCountBadge");
@@ -826,6 +856,17 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       if (!pinSelect || !pinMeta || !deleteBtn || !countBadge) return;
 
       countBadge.textContent = `Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin`;
+
+      const stats = computeJourneyStats(visibleItems);
+      if (statsCard) {{
+        statsCard.innerHTML =
+          `📏 <strong>ចម្ងាយសរុប៖</strong> ${{formatDistance(stats.totalKm)}} · ⏱️ <strong>រយៈពេល៖</strong> ${{escapeHtml(stats.spanText)}}<br/>` +
+          `🛑 <strong>ចំណុចឈប់ (≥15នាទី)៖</strong> ${{stats.stopCount}} កន្លែង · 📍 <strong>ចាប់ផ្តើម → ចុងក្រោយ</strong>`;
+      }}
+
+      if (clearAllBtn) {{
+        clearAllBtn.disabled = isMutatingPin || activeItems.length === 0;
+      }}
 
       if (visibleItems.length === 0) {{
         pinSelect.innerHTML = `<option value="">-- គ្មាន Pin នៅសល់ --</option>`;
@@ -847,13 +888,16 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         .reverse()
         .map(item => {{
           const tsLabel = item.point.timestamp || "គ្មានម៉ោង";
-          const dbIdLabel = item.point.id ?? "N/A";
-          return `<option value="${{escapeHtml(item.key)}}">លំដាប់ #${{item.seqNum}}/${{item.totalSeq}} (ID: ${{escapeHtml(dbIdLabel)}}) | ${{escapeHtml(tsLabel)}}</option>`;
+          const dbTag = showDbId && item.point.id !== null && item.point.id !== undefined
+            ? ` (DB ID: ${{escapeHtml(item.point.id)}})`
+            : "";
+          const roleTag = item.seqNum === 1 ? " [ចាប់ផ្តើម]" : (item.seqNum === item.totalSeq ? " [ចុងក្រោយ]" : "");
+          return `<option value="${{escapeHtml(item.key)}}">លំដាប់ #${{item.seqNum}}/${{item.totalSeq}}${{dbTag}}${{roleTag}} | ${{escapeHtml(tsLabel)}}</option>`;
         }})
         .join("");
 
       pinSelect.value = selectedPinKey;
-      deleteBtn.disabled = isDeletingPin;
+      deleteBtn.disabled = isMutatingPin;
       if (dirBtn) dirBtn.disabled = false;
 
       const currentItem = visibleItems.find(item => item.key === selectedPinKey) || visibleItems[visibleItems.length - 1];
@@ -862,10 +906,12 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       const distText = userPos
         ? `<br/><strong>ចម្ងាយពីអ្នក៖</strong> ${{formatDistance(haversineKm(userPos.lat, userPos.lon, pt.lat, pt.lon))}}`
         : "";
+      const dbIdLine = showDbId
+        ? `<br/><strong>DB ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}}`
+        : "";
 
       pinMeta.innerHTML = `
-        <strong>លំដាប់ Pin៖</strong> #${{currentItem.seqNum}} / ${{currentItem.totalSeq}} (Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin)<br/>
-        <strong>DB ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}} | <strong>User:</strong> ${{escapeHtml(pt.user_id ?? "N/A")}}<br/>
+        <strong>លំដាប់ Pin៖</strong> #${{currentItem.seqNum}} / ${{currentItem.totalSeq}} (Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin)${{dbIdLine}}<br/>
         <strong>ម៉ោង:</strong> ${{escapeHtml(pt.timestamp || "N/A")}}<br/>
         <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}${{distText}}
       `;
@@ -898,25 +944,35 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
       visibleItems.forEach((item, idx) => {{
         const p = item.point;
+        const isFirst = idx === 0;
         const isLatest = idx === visibleItems.length - 1;
         const isSelected = item.key === selectedPinKey;
 
+        const strokeColor = isSelected
+          ? "#2563EB"
+          : (isLatest ? "#DC2626" : (isFirst ? "#16A34A" : "#111827"));
+
         const marker = L.circleMarker([p.lat, p.lon], {{
-          radius: isLatest ? 9 : (isSelected ? 8 : 6),
-          color: isSelected ? "#2563EB" : (isLatest ? "#DC2626" : "#111827"),
-          weight: (isLatest || isSelected) ? 3 : 1.5,
+          radius: isLatest ? 9 : (isFirst || isSelected ? 8 : 6),
+          color: strokeColor,
+          weight: (isLatest || isSelected || isFirst) ? 3 : 1.5,
           fillColor: p.hex,
           fillOpacity: 0.92
         }});
 
+        const badgeLabel = isLatest ? " (ចុងក្រោយ)" : (isFirst ? " (ចាប់ផ្តើម)" : "");
+        const dbIdPopup = showDbId
+          ? `DB ID៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>`
+          : "";
+
         marker.bindPopup(
           `<div>
             <strong>${{escapeHtml(p.emoji)}} ${{escapeHtml(p.label)}}</strong><br/>
-            <strong>លំដាប់ Pin៖ #${{item.seqNum}} / ${{item.totalSeq}}</strong><br/>
+            <strong>លំដាប់ Pin៖ #${{item.seqNum}} / ${{item.totalSeq}}${{badgeLabel}}</strong><br/>
             Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin<br/>
-            DB ID៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>
+            ${{dbIdPopup}}
             ម៉ោង៖ ${{escapeHtml(p.timestamp || "N/A")}}<br/>
-            ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
+            ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}
           </div>`
         );
 
@@ -932,18 +988,17 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     }}
 
     async function deleteSelectedPinInDb() {{
-      if (!selectedPinKey || isDeletingPin) return;
+      if (!selectedPinKey || isMutatingPin) return;
       const targetItem = activeItems.find(item => item.key === selectedPinKey);
       if (!targetItem) return;
 
       const targetUserId = targetItem.point.user_id ?? mapUserId;
       if (!targetUserId) return;
 
-      isDeletingPin = true;
-      const deleteBtn = document.getElementById("deletePinBtn");
+      isMutatingPin = true;
       const statusNote = document.getElementById("statusNote");
-      if (deleteBtn) deleteBtn.disabled = true;
       if (statusNote) statusNote.textContent = "កំពុងលុប Pin ចេញពី Database...";
+      updateSettingsDrawer(getOrderedRemainingItems());
 
       try {{
         const resp = await fetch("/api/delete-pin", {{
@@ -983,7 +1038,54 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
           noteEl.textContent = `❌ លុបមិនបាន៖ ${{err.message || err}}`;
         }}
       }} finally {{
-        isDeletingPin = false;
+        isMutatingPin = false;
+        updateSettingsDrawer(getOrderedRemainingItems());
+      }}
+    }}
+
+    async function clearAllPinsInDb() {{
+      if (isMutatingPin || activeItems.length === 0) return;
+      const targetUserId = activeItems[0]?.point?.user_id ?? mapUserId;
+      if (!targetUserId) return;
+
+      const confirmed = window.confirm(
+        `តើអ្នកប្រាកដទេថាចង់លុប Pin ទាំងអស់ (${{activeItems.length}} Pin) របស់ User ${{targetUserId}} ចេញពី Database ជាអចិន្ត្រៃយ៍?`
+      );
+      if (!confirmed) return;
+
+      isMutatingPin = true;
+      const statusNote = document.getElementById("statusNote");
+      if (statusNote) statusNote.textContent = "កំពុងលុប Pin ទាំងអស់ចេញពី Database...";
+      updateSettingsDrawer(getOrderedRemainingItems());
+
+      try {{
+        const resp = await fetch("/api/clear-pins", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ user_id: targetUserId }})
+        }});
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {{
+          throw new Error(data.error || data.message || "Clear all failed");
+        }}
+
+        activeItems = [];
+        selectedPinKey = null;
+        clearDirections();
+        refreshDateOptions();
+        renderMarkers();
+
+        const noteEl = document.getElementById("statusNote");
+        if (noteEl) {{
+          noteEl.textContent = `✅ បានលុប Pin ទាំងអស់ចេញពី DB រួច! Pin ដែលនៅសល់៖ 0 Pin`;
+        }}
+      }} catch (err) {{
+        const noteEl = document.getElementById("statusNote");
+        if (noteEl) {{
+          noteEl.textContent = `❌ លុបទាំងអស់មិនបាន៖ ${{err.message || err}}`;
+        }}
+      }} finally {{
+        isMutatingPin = false;
         updateSettingsDrawer(getOrderedRemainingItems());
       }}
     }}
@@ -1004,6 +1106,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
             <span>⚙️ កំណត់ Pin</span>
             <span class="pin-badge" id="pinCountBadge">Pin ដែលនៅសល់៖ 0 Pin</span>
           </div>
+          <div class="stats-card" id="statsCard"></div>
           <div class="drawer-row">
             <label for="dateFilter">ត្រងតាមថ្ងៃ</label>
             <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (Pin នៅសល់ ${{activeItems.length}})</option></select>
@@ -1011,6 +1114,10 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
           <label class="checkbox-row">
             <input type="checkbox" id="toggleRouteCheckbox" checked />
             <span>បង្ហាញបន្ទាត់ផ្លូវ (Route Line)</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="toggleDbIdCheckbox" />
+            <span>បង្ហាញ DB ID (សម្រាប់ Admin/Debug)</span>
           </label>
           <div class="drawer-row">
             <label for="pinSelect">ជ្រើស Pin តាមលំដាប់</label>
@@ -1030,6 +1137,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
             <button type="button" class="btn-secondary" id="reloadMapBtn" title="ផ្ទុកផែនទីថ្មីពី Server">🔄 ផ្ទុកឡើងវិញ</button>
             <button type="button" class="btn-secondary" id="exportJsonBtn" title="ទាញយកទិន្នន័យ Pin ដែលនៅសល់">💾 JSON</button>
           </div>
+          <button type="button" class="btn-clear-all" id="clearAllPinsBtn">🧹 លុប Pin ទាំងអស់របស់ User (ពី DB)</button>
           <div class="status-note" id="statusNote"></div>
         </div>
       `;
@@ -1076,6 +1184,11 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         renderMarkers();
       }});
 
+      wrapper.querySelector("#toggleDbIdCheckbox").addEventListener("change", (e) => {{
+        showDbId = Boolean(e.target.checked);
+        renderMarkers();
+      }});
+
       wrapper.querySelector("#dateFilter").addEventListener("change", () => {{
         renderMarkers();
         const visibleItems = getOrderedRemainingItems();
@@ -1112,6 +1225,10 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
       wrapper.querySelector("#deletePinBtn").addEventListener("click", () => {{
         deleteSelectedPinInDb();
+      }});
+
+      wrapper.querySelector("#clearAllPinsBtn").addEventListener("click", () => {{
+        clearAllPinsInDb();
       }});
 
       wrapper.querySelector("#reloadMapBtn").addEventListener("click", () => {{
@@ -1153,6 +1270,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         <div class="legend-item"><span class="swatch" style="background:#FFD54F;"></span>🟡 12:00 PM – 3:59 PM</div>
         <div class="legend-item"><span class="swatch" style="background:#9E9E9E;"></span>🩶 4:00 PM – 5:59 PM</div>
         <div class="legend-item"><span class="swatch" style="background:#121212;"></span>⚫ 6:00 PM – 5:59 AM</div>
+        <div class="legend-item"><span class="swatch" style="background:#22C55E;"></span>🟢 ចំណុចចាប់ផ្តើម · 🔴 ចុងក្រោយ</div>
       `;
       return div;
     }};
@@ -1169,7 +1287,6 @@ def build_map(
     output_path: Path | str | None = None,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
 ) -> Path:
-    """បង្កើតឯកសារ HTML ផែនទីដោយប្រើ Atomic Write ដើម្បីកុំឱ្យឯកសារខូចពេលកំពុងសរសេរ។"""
     db_file = Path(db_path)
     out_dir = Path(output_dir)
 
@@ -1204,35 +1321,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Export rider location history to Leaflet HTML map."
     )
-    parser.add_argument(
-        "--user-id",
-        type=int,
-        default=DEFAULT_USER_ID,
-        help="Rider user_id (ប្រើ --all-users ដើម្បីយកទាំងអស់)",
-    )
-    parser.add_argument(
-        "--all-users",
-        action="store_true",
-        help="ទាញទិន្នន័យគ្រប់ user_id ទាំងអស់",
-    )
-    parser.add_argument(
-        "--db",
-        type=Path,
-        default=DEFAULT_DB_PATH,
-        help="ផ្លូវទៅកាន់ឯកសារ SQLite DB",
-    )
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help="Folder រក្សាទុកឯកសារ HTML",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        default=None,
-        help="ឈ្មោះឯកសារ HTML ទិន្នផល",
-    )
+    parser.add_argument("--user-id", type=int, default=DEFAULT_USER_ID)
+    parser.add_argument("--all-users", action="store_true")
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--out", type=Path, default=None)
     return parser.parse_args()
 
 
