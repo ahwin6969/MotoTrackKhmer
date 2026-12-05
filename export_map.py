@@ -345,6 +345,20 @@ def _render_map_html(
       text-decoration: none;
       text-align: center;
     }}
+    .btn-cancel-dir {{
+      background: #fff1f2;
+      color: #be123c;
+      border: 1px solid #fecdd3;
+      border-radius: 8px;
+      padding: 7px 9px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      display: none;
+    }}
+    .btn-cancel-dir.show {{
+      display: inline-block;
+    }}
     .btn-x {{
       background: #ffffff;
       color: #334155;
@@ -486,6 +500,7 @@ def _render_map_html(
       <div id="dirStatusBox" class="dir-status"></div>
       <div class="dir-actions">
         <button class="btn-dir" onclick="drawMapDirections()">🧭 Directions</button>
+        <button id="btnCancelDir" class="btn-cancel-dir" onclick="cancelDirections()" title="បោះបង់ Direction">✕ Cancel</button>
         <a id="googleMapsLink" class="btn-gmap" href="#" target="_blank" rel="noopener">Google Maps</a>
         <button class="btn-x" onclick="clearSelection()" title="បិទការជ្រើស">×</button>
       </div>
@@ -508,10 +523,6 @@ def _render_map_html(
     <div class="legend-item"><span class="dot" style="background:#facc15;"></span> 12:00 PM – 3:59 PM</div>
     <div class="legend-item"><span class="dot" style="background:#cbd5e1;"></span> 4:00 PM – 5:59 PM</div>
     <div class="legend-item"><span class="dot" style="background:#111827;"></span> 6:00 PM – 5:59 AM</div>
-    <div class="legend-item">
-      <span class="dot" style="background:#16a34a;border-color:#16a34a;"></span> ចំណុចចាប់ផ្តើម ·
-      <span class="dot" style="background:#ef4444;border-color:#ef4444;"></span> ចុងក្រោយ
-    </div>
   </div>
 
   <div id="toastMsg" class="toast-msg"></div>
@@ -522,10 +533,20 @@ def _render_map_html(
     crossorigin=""
   ></script>
   <script>
-    const TARGET_USER_ID = {int(effective_target_uid)};
+    function resolveInitialUserId(fallbackUid, pts) {{
+      if (fallbackUid && fallbackUid > 0) return fallbackUid;
+      if (Array.isArray(pts) && pts.length > 0 && pts[0].user_id) {{
+        return Number(pts[0].user_id);
+      }}
+      const m = window.location.pathname.match(/map_(?:preview_)?(\d+)\.html$/);
+      return m ? parseInt(m[1], 10) : 0;
+    }}
+
+    const INITIAL_POINTS = {points_json};
+    const TARGET_USER_ID = resolveInitialUserId({int(effective_target_uid)}, INITIAL_POINTS);
     const IS_DRAFT_PREVIEW = TARGET_USER_ID >= {DRAFT_TEMP_USER_BASE};
     const MAP_MODE = IS_DRAFT_PREVIEW ? "draft" : "live";
-    let allPoints = {points_json};
+    let allPoints = INITIAL_POINTS;
     let selectedDateFilter = "ALL";
     let selectedIdx = Math.max(0, allPoints.length - 1);
     let myLatLng = null;
@@ -672,8 +693,8 @@ def _render_map_html(
       selectedDateFilter = document.getElementById("dateFilterSelect").value;
       const filtered = getFilteredPoints();
       selectedIdx = filtered.length > 0 ? filtered.length - 1 : -1;
-      showDirectionOnMap = false;
-      renderMap(true);
+      cancelDirections(true);
+      renderMap(true, false);
     }}
 
     function toggleSettingsPanel() {{
@@ -687,7 +708,7 @@ def _render_map_html(
       showLines = !showLines;
       const btn = document.getElementById("lineToggleBtn");
       btn.classList.toggle("line-off", !showLines);
-      renderMap(false);
+      renderMap(false, false);
       showToast(showLines ? "បានបើកបង្ហាញ Line តាមផ្លូវ" : "បានបិទ Line");
     }}
 
@@ -808,9 +829,7 @@ def _render_map_html(
       }});
     }}
 
-    function getPinColor(ts, isFirst, isLast) {{
-      if (isFirst) return "#16a34a";
-      if (isLast) return "#ef4444";
+    function getPinColor(ts) {{
       const h = getHourUtc7(ts);
       if (h >= 6 && h < 12) return "#ffffff";
       if (h >= 12 && h < 16) return "#facc15";
@@ -955,7 +974,7 @@ def _render_map_html(
       const points = getFilteredPoints();
       document.getElementById("remCount").textContent = String(points.length);
       document.getElementById("dbRemCount").textContent = String(allPoints.length);
-      document.getElementById("btnDeletePin").disabled = points.length === 0 || selectedIdx < 0;
+      document.getElementById("btnDeletePin").disabled = points.length === 0 || selectedIdx < 0 || !points[selectedIdx];
 
       const box = document.getElementById("pinDetailBox");
       const gLink = document.getElementById("googleMapsLink");
@@ -1000,6 +1019,32 @@ def _render_map_html(
       return `https://www.google.com/maps/dir/?api=1&destination=${{pt.lat}},${{pt.lon}}&travelmode=driving`;
     }}
 
+    function setDirectionUiActive(active) {{
+      const cancelBtn = document.getElementById("btnCancelDir");
+      if (cancelBtn) {{
+        cancelBtn.classList.toggle("show", active);
+      }}
+      if (!active) {{
+        const statusBox = document.getElementById("dirStatusBox");
+        statusBox.textContent = "";
+        statusBox.classList.remove("show");
+      }}
+    }}
+
+    function cancelDirections(silent = false) {{
+      showDirectionOnMap = false;
+      dirRenderSeq++;
+      if (directionLine) {{
+        map.removeLayer(directionLine);
+        directionLine = null;
+      }}
+      setDirectionUiActive(false);
+      updateMyMarker();
+      if (!silent) {{
+        showToast("បានបោះបង់ Direction");
+      }}
+    }}
+
     async function drawMapDirections() {{
       const points = getFilteredPoints();
       const statusBox = document.getElementById("dirStatusBox");
@@ -1009,6 +1054,7 @@ def _render_map_html(
       }}
       const pt = points[selectedIdx];
       showDirectionOnMap = true;
+      setDirectionUiActive(true);
       const currentSeq = ++dirRenderSeq;
 
       if (directionLine) {{
@@ -1020,7 +1066,7 @@ def _render_map_html(
         statusBox.textContent = "⏳ កំពុងទាញទីតាំងរបស់អ្នកដើម្បីគូសផ្លូវ...";
         statusBox.classList.add("show");
         requestCurrentLocation(() => {{
-          if (showDirectionOnMap) {{
+          if (showDirectionOnMap && currentSeq === dirRenderSeq) {{
             drawMapDirections();
           }}
         }});
@@ -1105,10 +1151,8 @@ def _render_map_html(
       points.forEach((pt, idx) => {{
         const ll = [pt.lat, pt.lon];
         latLngs.push(ll);
-        const isFirst = idx === 0;
-        const isLast = idx === points.length - 1;
         const isSel = idx === selectedIdx;
-        const color = getPinColor(pt.timestamp, isFirst, isLast);
+        const color = getPinColor(pt.timestamp);
 
         const m = L.circleMarker(ll, {{
           radius: isSel ? 9 : 7,
@@ -1166,11 +1210,7 @@ def _render_map_html(
 
     function clearSelection() {{
       selectedIdx = -1;
-      showDirectionOnMap = false;
-      dirRenderSeq++;
-      const statusBox = document.getElementById("dirStatusBox");
-      statusBox.textContent = "";
-      statusBox.classList.remove("show");
+      cancelDirections(true);
       renderDetail();
       renderMap(false, false);
     }}
@@ -1195,46 +1235,60 @@ def _render_map_html(
       const points = getFilteredPoints();
       if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) return;
       const pt = points[selectedIdx];
-      const resp = await fetch("/api/delete-pin", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{
-          user_id: TARGET_USER_ID,
-          mode: MAP_MODE,
-          pin_id: pt.id,
-          lat: pt.lat,
-          lon: pt.lon,
-          timestamp: pt.timestamp
-        }})
-      }});
-      const data = await resp.json();
-      if (resp.ok && data.ok) {{
-        allPoints = allPoints.filter((item) => item !== pt);
-        selectedIdx = Math.max(0, selectedIdx - 1);
-        renderMap(false, false);
-        showToast(data.message || "បានលុប Pin");
-      }} else {{
-        showToast(data.message || "មិនអាចលុប Pin បានទេ");
+      const uidToSend = TARGET_USER_ID || pt.user_id || 0;
+      const btn = document.getElementById("btnDeletePin");
+      if (btn) btn.disabled = true;
+
+      try {{
+        const resp = await fetch("/api/delete-pin", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            user_id: uidToSend,
+            mode: MAP_MODE,
+            pin_id: pt.id,
+            lat: pt.lat,
+            lon: pt.lon,
+            timestamp: pt.timestamp
+          }})
+        }});
+        const data = await resp.json().catch(() => ({{}}));
+        if (resp.ok && data.ok) {{
+          allPoints = allPoints.filter((item) => item !== pt);
+          selectedIdx = Math.max(0, Math.min(selectedIdx, allPoints.length - 1));
+          if (allPoints.length === 0) {{
+            cancelDirections(true);
+          }}
+          renderMap(false, false);
+          showToast(data.message || "បានលុប Pin");
+        }} else {{
+          if (btn) btn.disabled = false;
+          showToast(data.message || data.error || "មិនអាចលុប Pin បានទេ");
+        }}
+      }} catch (err) {{
+        if (btn) btn.disabled = false;
+        showToast("មានបញ្ហាបណ្ដាញពេលលុប Pin");
       }}
     }}
 
     async function clearAllPins() {{
       if (allPoints.length === 0) return;
       if (!window.confirm("តើអ្នកចង់លុប Pin ទាំងអស់របស់ User (ពី DB) មែនទេ?")) return;
+      const uidToSend = TARGET_USER_ID || (allPoints[0] && allPoints[0].user_id) || 0;
       const resp = await fetch("/api/clear-pins", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{
-          user_id: TARGET_USER_ID,
+          user_id: uidToSend,
           mode: MAP_MODE
         }})
       }});
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({{}}));
       if (resp.ok && data.ok) {{
         allPoints = [];
         selectedIdx = 0;
         selectedDateFilter = "ALL";
-        showDirectionOnMap = false;
+        cancelDirections(true);
         renderMap(false, false);
         showToast(data.message || "បានលុប Pin ទាំងអស់");
       }}
