@@ -1,1335 +1,738 @@
-import asyncio
-from datetime import datetime, timedelta, timezone
-import logging
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import html
+import json
 import os
 from pathlib import Path
-import re
 import sqlite3
-import threading
+import tempfile
+from typing import Any
+from zoneinfo import ZoneInfo
 
-from flask import Flask, Response, abort, send_from_directory
-from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
+DEFAULT_DB_PATH = Path(os.environ.get("DB_PATH", "/var/data/tada_rider_map.db"))
+DEFAULT_OUTPUT_DIR = Path(os.environ.get("MAPS_DIR", "/var/data/maps"))
+DEFAULT_USER_ID = 7649619488
+CAMBODIA_TZ = ZoneInfo("Asia/Phnom_Penh")
 
-try:
-    from db_backup import (
-        backup_db_to_telegram,
-        restore_db_from_file,
-        restore_latest_db_from_telegram,
-    )
-except Exception as exc:
-    backup_db_to_telegram = None
-    restore_db_from_file = None
-    restore_latest_db_from_telegram = None
-    logging.getLogger("MotoTrackKhmer").warning(
-        "db_backup import issue: %s", exc
-    )
 
-try:
-    from export_map import build_map
-except Exception as exc:
-    build_map = None
-    logging.getLogger("MotoTrackKhmer").warning(
-        "export_map import issue: %s", exc
-    )
+def parse_cambodia_datetime(timestamp_value: Any) -> datetime | None:
+    """បំលែង timestamp ទៅជា datetime តាមម៉ោងកម្ពុជា (UTC+7)។"""
+    if not timestamp_value:
+        return None
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-logger = logging.getLogger("MotoTrackKhmer")
+    raw_ts = str(timestamp_value).strip()
+    dt: datetime | None = None
 
-# កំណត់ Path ទៅកាន់ /var/data លើ Render Persistent Disk
-DB_PATH = Path(os.environ.get("DB_PATH", "/var/data/tada_rider_map.db"))
-SEED_DB_PATH = Path(os.environ.get("SEED_DB_PATH", "seed_backup.db"))
-MAPS_DIR = Path(os.environ.get("MAPS_DIR", "/var/data/maps"))
-MAP_BASE_URL = os.environ.get(
-    "MAP_BASE_URL",
-    "https://mototrackkhmer.onrender.com",
-).rstrip("/")
+    try:
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S"):
+            try:
+                dt = datetime.strptime(raw_ts, fmt)
+                break
+            except ValueError:
+                continue
 
-ADMIN_USER_ID = int(
-    os.environ.get("ADMIN_USER_ID")
-    or os.environ.get("ADMIN_ID")
-    or "7649619488"
-)
+    if dt is None:
+        return None
 
-raw_admin_username = (
-    os.environ.get("ADMIN_USERNAME") or "@mototrackkhmeradmin"
-).strip()
-ADMIN_USERNAME = (
-    raw_admin_username
-    if raw_admin_username.startswith("@")
-    else f"@{raw_admin_username}"
-)
+    if dt.tzinfo is not None:
+        return dt.astimezone(CAMBODIA_TZ)
+    return dt.replace(tzinfo=CAMBODIA_TZ)
 
-KHQR_PATH = Path(os.environ.get("KHQR_PATH", "khqr.png"))
-KH_TZ = timezone(timedelta(hours=7))
 
-AUTO_BACKUP_EVERY_PINS = int(os.environ.get("AUTO_BACKUP_EVERY_PINS", "25"))
-AUTO_BACKUP_INTERVAL_HOURS = float(
-    os.environ.get("AUTO_BACKUP_INTERVAL_HOURS", "6")
-)
-AUTO_RESTORE_ON_START = (
-    os.environ.get("AUTO_RESTORE_ON_START", "1").strip().lower()
-    in {
-        "1",
-        "true",
-        "yes",
-        "on",
+def classify_time_period(timestamp_value: Any) -> dict[str, str]:
+    """កំណត់ពណ៌ និងស្លាកតាមម៉ោង (UTC+7) ពី timestamp របស់ទិន្នន័យ។"""
+    dt = parse_cambodia_datetime(timestamp_value)
+    if dt is None:
+        return {
+            "label": "មិនស្គាល់ម៉ោង",
+            "color_name": "ស",
+            "hex": "#FFFFFF",
+            "emoji": "⚪",
+        }
+
+    hour = dt.hour
+    if 6 <= hour < 12:
+        return {
+            "label": "ពេលព្រឹក (6:00 AM – 11:59 AM)",
+            "color_name": "ស",
+            "hex": "#FFFFFF",
+            "emoji": "⚪",
+        }
+    if 12 <= hour < 16:
+        return {
+            "label": "ពេលរសៀល (12:00 PM – 3:59 PM)",
+            "color_name": "លឿង",
+            "hex": "#FFD54F",
+            "emoji": "🟡",
+        }
+    if 16 <= hour < 18:
+        return {
+            "label": "ពេលល្ងាច (4:00 PM – 5:59 PM)",
+            "color_name": "ប្រផេះ",
+            "hex": "#9E9E9E",
+            "emoji": "🩶",
+        }
+    return {
+        "label": "ពេលយប់ – ទៀបភ្លឺ (6:00 PM – 5:59 AM)",
+        "color_name": "ខ្មៅ",
+        "hex": "#121212",
+        "emoji": "⚫",
     }
-)
-
-_backup_lock = asyncio.Lock()
-_map_lock = asyncio.Lock()
-_new_pins_since_backup = 0
-_bot_loop: asyncio.AbstractEventLoop | None = None
-
-MAP_FILE_PATTERN = re.compile(r"^map_(\d+)\.html$")
-
-# Initialize Flask App
-flask_app = Flask(__name__)
 
 
-def kh_now() -> datetime:
-  """ត្រឡប់ម៉ោងបច្ចុប្បន្ននៅកម្ពុជា (UTC+7) ជា naive datetime សម្រាប់រក្សាទុកក្នុង DB។"""
-  return datetime.now(timezone.utc).astimezone(KH_TZ).replace(tzinfo=None)
+def ensure_indexes(conn: sqlite3.Connection) -> None:
+    """បង្កើត Index លើតារាង locations និងកំណត់ WAL mode ដើម្បីស្ថិតស្ថេរ និងលឿន។"""
+    table_exists = conn.execute(
+        """
+        SELECT 1
+        FROM sqlite_master
+        WHERE type = 'table' AND name = 'locations'
+        """
+    ).fetchone()
+    if not table_exists:
+        return
 
-
-def get_db_connection() -> sqlite3.Connection:
-  conn = sqlite3.connect(DB_PATH, timeout=30.0)
-  conn.execute("PRAGMA busy_timeout=15000;")
-  return conn
-
-
-def check_user_access(
-    user_id: int, now: datetime
-) -> tuple[bool, bool, datetime | None]:
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT paid_until, is_active FROM subscriptions WHERE user_id = ?",
-        (user_id,),
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=15000;")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_locations_user_id ON locations(user_id)"
     )
-    row = cursor.fetchone()
-  finally:
-    conn.close()
-
-  if row is None:
-    return False, True, None
-
-  paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-  is_active = int(row[1]) == 1
-  if not is_active:
-    return False, True, paid_until
-
-  if now >= paid_until:
-    return False, False, paid_until
-
-  return True, False, paid_until
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id)"
+    )
+    conn.commit()
 
 
-def _serve_protected_map(filename: str):
-  match = MAP_FILE_PATTERN.match(filename)
-  if not match:
-    abort(404)
+def fetch_locations(db_path: Path, user_id: int | None = None) -> list[dict[str, Any]]:
+    """ទាញទិន្នន័យទីតាំងចាស់-ថ្មីរបស់ user ពី SQLite ដោយរក្សាលំដាប់ និងត្រងកូអរដោនេ។"""
+    if not db_path.exists():
+        raise FileNotFoundError(f"រកមិនឃើញឯកសារមូលដ្ឋានទិន្នន័យ៖ {db_path}")
 
-  target_user_id = int(match.group(1))
-  now = kh_now()
-  allowed, is_pending_or_disabled, paid_until = check_user_access(
-      target_user_id, now
-  )
+    query = """
+        SELECT id, user_id, latitude, longitude, timestamp
+        FROM locations
+    """
+    params: list[Any] = []
+    if user_id is not None:
+        query += " WHERE user_id = ?"
+        params.append(user_id)
+    query += " ORDER BY id ASC"
 
-  if not allowed:
-    if is_pending_or_disabled:
-      reason_html = (
-          f"<p>គណនី ID <strong>{target_user_id}</strong> មិនទាន់បាន Approve "
-          f"ឬត្រូវបានបិទជាបណ្ដោះអាសន្ន។</p>"
-      )
-    else:
-      until_str = (
-          paid_until.strftime("%Y-%m-%d %H:%M")
-          if paid_until is not None
-          else "មិនស្គាល់"
-      )
-      reason_html = (
-          f"<p>រយៈពេលប្រើប្រាស់របស់គណនី ID <strong>{target_user_id}</strong> "
-          f"បានផុតកំណត់នៅ <strong>{until_str}</strong> (ម៉ោងកម្ពុជា)។</p>"
-      )
+    with sqlite3.connect(db_path, timeout=30.0) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_indexes(conn)
+        cursor = conn.cursor()
+        cursor.execute(query, params)
+        rows = cursor.fetchall()
 
-    html_page = f"""<!DOCTYPE html>
+    valid_points: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            lat = float(row["latitude"])
+            lon = float(row["longitude"])
+        except (TypeError, ValueError):
+            continue
+
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            continue
+        if lat == 0.0 and lon == 0.0:
+            continue
+
+        dt = parse_cambodia_datetime(row["timestamp"])
+        date_str = dt.strftime("%Y-%m-%d") if dt is not None else ""
+        formatted_ts = (
+            dt.strftime("%Y-%m-%d %H:%M:%S")
+            if dt is not None
+            else str(row["timestamp"] or "")
+        )
+        period = classify_time_period(row["timestamp"])
+        valid_points.append(
+            {
+                "id": row["id"],
+                "user_id": row["user_id"],
+                "lat": lat,
+                "lon": lon,
+                "timestamp": formatted_ts,
+                "date": date_str,
+                "label": period["label"],
+                "hex": period["hex"],
+                "emoji": period["emoji"],
+            }
+        )
+
+    return valid_points
+
+
+def _safe_json_for_script(data: Any) -> str:
+    """ការពារការបិទ tag </script> ដោយចៃដន្យក្នុង JSON។"""
+    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+
+
+def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
+    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដែលបង្ហាញតែផែនទី និងប៊ូតុងកំណត់នៅខាងលើ។"""
+    title_target = f"User {user_id}" if user_id is not None else "All Riders"
+    safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
+    points_json = _safe_json_for_script(points)
+    storage_key_json = _safe_json_for_script(
+        f"mototrack_hidden_pins_{user_id if user_id is not None else 'all'}"
+    )
+
+    return f"""<!DOCTYPE html>
 <html lang="km">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ផែនទីត្រូវបានបិទ - MotoTrackKhmer</title>
+  <title>{safe_title}</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    crossorigin=""
+  />
   <style>
-    body {{
+    html, body, #map {{
+      height: 100%;
+      width: 100%;
+      margin: 0;
+      padding: 0;
+    }}
+    .setting-btn {{
+      background: rgba(30, 41, 59, 0.96);
+      color: #ffffff;
+      border: 1px solid #0f172a;
+      border-radius: 8px;
+      padding: 7px 12px;
       font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+    }}
+    .setting-btn:hover {{
       background: #0f172a;
-      color: #f8fafc;
+    }}
+    .settings-drawer {{
+      display: none;
+      background: rgba(255, 255, 255, 0.98);
+      padding: 12px 14px;
+      border-radius: 10px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12.5px;
+      color: #111827;
+      width: 275px;
+      max-width: 86vw;
+      border-top: 3px solid #1e293b;
+      margin-top: 6px;
+    }}
+    .settings-drawer.open {{
+      display: block;
+    }}
+    .drawer-header {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 700;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #e2e8f0;
+    }}
+    .pin-badge {{
+      background: #e0f2fe;
+      color: #075985;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+    }}
+    .drawer-row {{
+      margin-bottom: 8px;
+    }}
+    .drawer-row label {{
+      display: block;
+      font-weight: 700;
+      margin-bottom: 4px;
+      font-size: 12px;
+    }}
+    .settings-drawer select {{
+      width: 100%;
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #cbd5e1;
+      background: #fff;
+    }}
+    .pin-meta {{
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 12px;
+      line-height: 1.5;
+      margin-bottom: 8px;
+      color: #334155;
+    }}
+    .card-actions {{
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }}
+    .btn-delete {{
+      flex: 1;
+      background: #dc2626;
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }}
+    .btn-delete:hover:not(:disabled) {{
+      background: #b91c1c;
+    }}
+    .btn-delete:disabled {{
+      opacity: 0.45;
+      cursor: not-allowed;
+    }}
+    .btn-secondary {{
+      background: #f1f5f9;
+      color: #1e293b;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12px;
+      cursor: pointer;
+    }}
+    .btn-secondary:hover {{
+      background: #e2e8f0;
+    }}
+    .status-note {{
+      margin-top: 7px;
+      font-size: 11px;
+      color: #475569;
+      line-height: 1.4;
+    }}
+    .legend {{
+      background: rgba(255, 255, 255, 0.94);
+      padding: 9px 12px;
+      border-radius: 8px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+      font-family: "Noto Sans Khmer", sans-serif;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: #1f2937;
+    }}
+    .legend-title {{
+      font-weight: 700;
+      margin-bottom: 5px;
+    }}
+    .legend-item {{
       display: flex;
       align-items: center;
-      justify-content: center;
-      min-height: 100vh;
-      margin: 0;
-      padding: 20px;
+      gap: 8px;
     }}
-    .box {{
-      background: #1e293b;
-      border: 1px solid #334155;
-      border-radius: 12px;
-      padding: 24px;
-      max-width: 420px;
-      width: 100%;
-      line-height: 1.65;
-      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.35);
-    }}
-    h2 {{
-      margin-top: 0;
-      color: #f87171;
-      font-size: 19px;
-    }}
-    .admin {{
-      color: #38bdf8;
-      font-weight: 700;
+    .swatch {{
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      border: 1px solid #374151;
+      display: inline-block;
+      flex-shrink: 0;
     }}
   </style>
 </head>
 <body>
-  <div class="box">
-    <h2>🔒 មិនអាចបើកផែនទីបានទេ</h2>
-    {reason_html}
-    <p>សូមទាក់ទង Admin <span class="admin">{ADMIN_USERNAME}</span> ដើម្បីបន្ត ឬបើកសិទ្ធិប្រើប្រាស់។</p>
-  </div>
+  <div id="map"></div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script>
+    const initialPoints = {points_json};
+    const storageKey = {storage_key_json};
+
+    function loadHiddenSet() {{
+      try {{
+        const raw = localStorage.getItem(storageKey);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(parsed) ? parsed : []);
+      }} catch (_) {{
+        return new Set();
+      }}
+    }}
+
+    function saveHiddenSet(setObj) {{
+      try {{
+        localStorage.setItem(storageKey, JSON.stringify([...setObj]));
+      }} catch (_) {{}}
+    }}
+
+    const hiddenPinKeys = loadHiddenSet();
+    let selectedPinKey = null;
+
+    const indexedPoints = initialPoints.map((p, idx) => ({{
+      key: p.id !== null && p.id !== undefined ? `id_${{p.id}}` : `idx_${{idx}}_${{p.lat}}_${{p.lon}}`,
+      point: p,
+      index: idx
+    }}));
+
+    const params = new URLSearchParams(window.location.search);
+    const qLat = parseFloat(params.get("lat"));
+    const qLon = parseFloat(params.get("lon"));
+
+    let defaultCenter = [11.5564, 104.9282]; // ភ្នំពេញ
+    let defaultZoom = 13;
+
+    if (!Number.isNaN(qLat) && !Number.isNaN(qLon)) {{
+      defaultCenter = [qLat, qLon];
+      defaultZoom = 16;
+    }} else if (indexedPoints.length > 0) {{
+      const last = indexedPoints[indexedPoints.length - 1].point;
+      defaultCenter = [last.lat, last.lon];
+      defaultZoom = 15;
+    }}
+
+    const map = L.map("map").setView(defaultCenter, defaultZoom);
+
+    L.tileLayer(
+      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
+      {{
+        maxZoom: 19,
+        attribution: "Tiles &copy; Esri"
+      }}
+    ).addTo(map);
+
+    const markersLayer = L.layerGroup().addTo(map);
+
+    function escapeHtml(value) {{
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }}
+
+    function getUnhiddenItems() {{
+      return indexedPoints.filter(item => !hiddenPinKeys.has(item.key));
+    }}
+
+    function getVisibleItems() {{
+      const selectedDate = document.getElementById("dateFilter")?.value || "ALL";
+      return getUnhiddenItems().filter(item => {{
+        if (selectedDate !== "ALL" && item.point.date !== selectedDate) return false;
+        return true;
+      }});
+    }}
+
+    function refreshDateOptions() {{
+      const selectEl = document.getElementById("dateFilter");
+      if (!selectEl) return;
+      const prevValue = selectEl.value;
+      const unhidden = getUnhiddenItems();
+
+      const dateCounts = new Map();
+      for (const item of unhidden) {{
+        if (item.point.date) {{
+          dateCounts.set(item.point.date, (dateCounts.get(item.point.date) || 0) + 1);
+        }}
+      }}
+      const uniqueDates = [...dateCounts.keys()].sort().reverse();
+
+      selectEl.innerHTML = [
+        `<option value="ALL">ថ្ងៃទាំងអស់ (${{unhidden.length}})</option>`,
+        ...uniqueDates.map(d => `<option value="${{escapeHtml(d)}}">${{escapeHtml(d)}} (${{dateCounts.get(d)}})</option>`)
+      ].join("");
+
+      if ([...selectEl.options].some(opt => opt.value === prevValue)) {{
+        selectEl.value = prevValue;
+      }} else {{
+        selectEl.value = "ALL";
+      }}
+    }}
+
+    function updateSettingsDrawer(visibleItems) {{
+      const pinSelect = document.getElementById("pinSelect");
+      const pinMeta = document.getElementById("pinMeta");
+      const deleteBtn = document.getElementById("deletePinBtn");
+      const countBadge = document.getElementById("pinCountBadge");
+      const statusNote = document.getElementById("statusNote");
+
+      if (!pinSelect || !pinMeta || !deleteBtn || !countBadge) return;
+
+      countBadge.textContent = `បង្ហាញ ${{visibleItems.length}} Pin`;
+
+      if (visibleItems.length === 0) {{
+        pinSelect.innerHTML = `<option value="">-- គ្មាន Pin សម្រាប់ជ្រើស --</option>`;
+        pinMeta.textContent = "មិនមាន Pin ណាមួយកំពុងបង្ហាញលើផែនទីទេ។";
+        deleteBtn.disabled = true;
+        if (statusNote) {{
+          statusNote.textContent = `លាក់ក្នុង browser: ${{hiddenPinKeys.size}} Pin (ទិន្នន័យក្នុង DB នៅដដែល)`;
+        }}
+        return;
+      }}
+
+      if (!selectedPinKey || !visibleItems.some(item => item.key === selectedPinKey)) {{
+        selectedPinKey = visibleItems[visibleItems.length - 1].key;
+      }}
+
+      pinSelect.innerHTML = visibleItems
+        .slice()
+        .reverse()
+        .map(item => {{
+          const idLabel = item.point.id ?? `#${{item.index + 1}}`;
+          const tsLabel = item.point.timestamp || "គ្មានម៉ោង";
+          return `<option value="${{escapeHtml(item.key)}}">Pin ID: ${{escapeHtml(idLabel)}} | ${{escapeHtml(tsLabel)}}</option>`;
+        }})
+        .join("");
+
+      pinSelect.value = selectedPinKey;
+      deleteBtn.disabled = false;
+
+      const currentItem = visibleItems.find(item => item.key === selectedPinKey) || visibleItems[visibleItems.length - 1];
+      const pt = currentItem.point;
+      pinMeta.innerHTML = `
+        <strong>ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}} | <strong>User:</strong> ${{escapeHtml(pt.user_id ?? "N/A")}}<br/>
+        <strong>ម៉ោង:</strong> ${{escapeHtml(pt.timestamp || "N/A")}}<br/>
+        <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}
+      `;
+
+      if (statusNote) {{
+        statusNote.textContent = `លាក់ក្នុង browser: ${{hiddenPinKeys.size}} Pin (ទិន្នន័យក្នុង DB នៅដដែល)`;
+      }}
+    }}
+
+    function renderMarkers() {{
+      markersLayer.clearLayers();
+      const visibleItems = getVisibleItems();
+
+      visibleItems.forEach((item, idx) => {{
+        const p = item.point;
+        const isLatest = idx === visibleItems.length - 1;
+        const isSelected = item.key === selectedPinKey;
+
+        const marker = L.circleMarker([p.lat, p.lon], {{
+          radius: isLatest ? 9 : (isSelected ? 8 : 6),
+          color: isSelected ? "#2563EB" : (isLatest ? "#DC2626" : "#111827"),
+          weight: (isLatest || isSelected) ? 3 : 1.5,
+          fillColor: p.hex,
+          fillOpacity: 0.92
+        }});
+
+        marker.bindPopup(
+          `<div>
+            <strong>${{escapeHtml(p.emoji)}} ${{escapeHtml(p.label)}}</strong><br/>
+            ID Pin៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>
+            ម៉ោង៖ ${{escapeHtml(p.timestamp || "N/A")}}<br/>
+            ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}<br/>
+            ចំណុចទី៖ #${{idx + 1}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
+          </div>`
+        );
+
+        marker.on("click", () => {{
+          selectedPinKey = item.key;
+          updateSettingsDrawer(visibleItems);
+        }});
+
+        marker.addTo(markersLayer);
+      }});
+
+      updateSettingsDrawer(visibleItems);
+    }}
+
+    const topControl = L.control({{ position: "topright" }});
+    topControl.onAdd = function () {{
+      const wrapper = L.DomUtil.create("div", "");
+      L.DomEvent.disableClickPropagation(wrapper);
+
+      wrapper.innerHTML = `
+        <button type="button" class="setting-btn" id="toggleSettingBtn">⚙️ កំណត់</button>
+        <div class="settings-drawer" id="settingsDrawer">
+          <div class="drawer-header">
+            <span>⚙️ កំណត់ & លាក់ Pin</span>
+            <span class="pin-badge" id="pinCountBadge">បង្ហាញ 0 Pin</span>
+          </div>
+          <div class="drawer-row">
+            <label for="dateFilter">ត្រងតាមថ្ងៃ</label>
+            <select id="dateFilter"><option value="ALL">ថ្ងៃទាំងអស់ (${{indexedPoints.length}})</option></select>
+          </div>
+          <div class="drawer-row">
+            <label for="pinSelect">ជ្រើស Pin</label>
+            <select id="pinSelect"></select>
+          </div>
+          <div class="pin-meta" id="pinMeta">កំពុងផ្ទុកទិន្នន័យ Pin...</div>
+          <div class="card-actions">
+            <button type="button" class="btn-delete" id="deletePinBtn">🗑️ លាក់ Pin</button>
+            <button type="button" class="btn-secondary" id="restorePinsBtn" title="បង្ហាញ Pin ដែលបានលាក់មកវិញ">↩️ យកមកវិញ</button>
+            <button type="button" class="btn-secondary" id="exportJsonBtn" title="ទាញយកទិន្នន័យ Pin ដែលកំពុងបង្ហាញ">💾 JSON</button>
+          </div>
+          <div class="status-note" id="statusNote"></div>
+        </div>
+      `;
+
+      wrapper.querySelector("#toggleSettingBtn").addEventListener("click", () => {{
+        const drawer = wrapper.querySelector("#settingsDrawer");
+        drawer.classList.toggle("open");
+      }});
+
+      wrapper.querySelector("#dateFilter").addEventListener("change", () => {{
+        renderMarkers();
+        const visibleItems = getVisibleItems();
+        if (visibleItems.length > 0) {{
+          const last = visibleItems[visibleItems.length - 1].point;
+          map.setView([last.lat, last.lon], 15);
+        }}
+      }});
+
+      wrapper.querySelector("#pinSelect").addEventListener("change", (e) => {{
+        selectedPinKey = e.target.value;
+        renderMarkers();
+        const visibleItems = getVisibleItems();
+        const chosen = visibleItems.find(item => item.key === selectedPinKey);
+        if (chosen) {{
+          map.setView([chosen.point.lat, chosen.point.lon], 16);
+        }}
+      }});
+
+      wrapper.querySelector("#deletePinBtn").addEventListener("click", () => {{
+        if (!selectedPinKey) return;
+        hiddenPinKeys.add(selectedPinKey);
+        saveHiddenSet(hiddenPinKeys);
+        selectedPinKey = null;
+        refreshDateOptions();
+        renderMarkers();
+      }});
+
+      wrapper.querySelector("#restorePinsBtn").addEventListener("click", () => {{
+        hiddenPinKeys.clear();
+        saveHiddenSet(hiddenPinKeys);
+        selectedPinKey = null;
+        refreshDateOptions();
+        renderMarkers();
+      }});
+
+      wrapper.querySelector("#exportJsonBtn").addEventListener("click", () => {{
+        const remainingPoints = getUnhiddenItems().map(item => item.point);
+        const blob = new Blob([JSON.stringify(remainingPoints, null, 2)], {{ type: "application/json" }});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "remaining_pins.json";
+        a.click();
+        URL.revokeObjectURL(url);
+      }});
+
+      return wrapper;
+    }};
+    topControl.addTo(map);
+
+    refreshDateOptions();
+    renderMarkers();
+
+    const legend = L.control({{ position: "bottomright" }});
+    legend.onAdd = function () {{
+      const div = L.DomUtil.create("div", "legend");
+      div.innerHTML = `
+        <div class="legend-title">ពន្យល់ពណ៌តាមពេលវេលា (UTC+7)</div>
+        <div class="legend-item"><span class="swatch" style="background:#FFFFFF;"></span>⚪ 6:00 AM – 11:59 AM</div>
+        <div class="legend-item"><span class="swatch" style="background:#FFD54F;"></span>🟡 12:00 PM – 3:59 PM</div>
+        <div class="legend-item"><span class="swatch" style="background:#9E9E9E;"></span>🩶 4:00 PM – 5:59 PM</div>
+        <div class="legend-item"><span class="swatch" style="background:#121212;"></span>⚫ 6:00 PM – 5:59 AM</div>
+      `;
+      return div;
+    }};
+    legend.addTo(map);
+  </script>
 </body>
-</html>"""
-    return Response(html_page, status=403, mimetype="text/html; charset=utf-8")
-
-  return send_from_directory(MAPS_DIR, filename)
+</html>
+"""
 
 
-@flask_app.route("/")
-def home():
-  return "MotoTrackKhmer Bot & Web Service is running!"
+def build_map(
+    user_id: int | None = DEFAULT_USER_ID,
+    db_path: Path | str = DEFAULT_DB_PATH,
+    output_path: Path | str | None = None,
+    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+) -> Path:
+    """បង្កើតឯកសារ HTML ផែនទីដោយប្រើ Atomic Write ដើម្បីកុំឱ្យឯកសារខូចពេលកំពុងសរសេរ។"""
+    db_file = Path(db_path)
+    out_dir = Path(output_dir)
 
+    if output_path is None:
+        filename = f"map_{user_id}.html" if user_id is not None else "map.html"
+        out_file = out_dir / filename
+    else:
+        custom_path = Path(output_path)
+        out_file = custom_path if custom_path.is_absolute() else out_dir / custom_path
 
-@flask_app.route("/maps/<path:filename>")
-def serve_map(filename):
-  return _serve_protected_map(filename)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
 
+    points = fetch_locations(db_file, user_id=user_id)
+    html_content = render_html(points, user_id=user_id)
 
-@flask_app.route("/<path:filename>")
-def serve_map_root(filename):
-  return _serve_protected_map(filename)
-
-
-def db_has_data(db_path: Path) -> bool:
-  """ពិនិត្យថា Database មានទិន្នន័យ subscriptions ឬ locations រួចហើយឬនៅ។"""
-  if not db_path.exists():
-    return False
-
-  conn = sqlite3.connect(db_path, timeout=10.0)
-  try:
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN"
-        " ('subscriptions', 'locations')"
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=".tmp_map_", suffix=".html", dir=str(out_file.parent)
     )
-    tables = {row[0] for row in cur.fetchall()}
-    if not tables:
-      return False
-
-    if "subscriptions" in tables:
-      cur.execute("SELECT 1 FROM subscriptions LIMIT 1")
-      if cur.fetchone():
-        return True
-
-    if "locations" in tables:
-      cur.execute("SELECT 1 FROM locations LIMIT 1")
-      if cur.fetchone():
-        return True
-
-    return False
-  except sqlite3.Error:
-    return False
-  finally:
-    conn.close()
-
-
-def auto_restore_db_if_empty(target_db: Path, seed_db: Path, token: str) -> None:
-  """ស្តារ DB ពី file seed/backup ក្នុង repo ជាមុន បើគ្មានទើបសាកពី Telegram។"""
-  if not AUTO_RESTORE_ON_START or db_has_data(target_db):
-    return
-
-  if seed_db.exists() and restore_db_from_file is not None:
     try:
-      restored = restore_db_from_file(backup_file=seed_db, target_db=target_db)
-      logger.info(
-          "Auto-restored DB from seed file '%s' -> '%s'", seed_db, restored
-      )
-      return
-    except Exception as exc:
-      logger.warning("Failed to restore from seed file '%s': %s", seed_db, exc)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(html_content)
+        os.replace(tmp_name, out_file)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
 
-  if restore_latest_db_from_telegram is not None:
-    try:
-      restored_tg = restore_latest_db_from_telegram(
-          target_db=target_db, bot_token=token
-      )
-      if restored_tg:
-        logger.info("Auto-restored DB from Telegram backup: %s", restored_tg)
-        return
-    except Exception as exc:
-      logger.warning("Failed to restore from Telegram backup: %s", exc)
-
-  logger.info("No seed file or Telegram DB backup found; starting with fresh DB.")
+    return out_file
 
 
-def init_db() -> None:
-  """បង្កើត table, column និង index ដើម្បីធានាថា DB មានទម្រង់ពេញលេញ។"""
-  DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-  MAPS_DIR.mkdir(parents=True, exist_ok=True)
-
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute("PRAGMA journal_mode=WAL;")
-    cursor.execute("PRAGMA synchronous=NORMAL;")
-
-    cursor.execute("""
-            CREATE TABLE IF NOT EXISTS locations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                latitude REAL NOT NULL,
-                longitude REAL NOT NULL,
-                timestamp TEXT NOT NULL
-            )
-            """)
-
-    cursor.execute("""
-            CREATE TABLE IF NOT EXISTS subscriptions (
-                user_id INTEGER PRIMARY KEY,
-                started_at TEXT NOT NULL,
-                paid_until TEXT NOT NULL,
-                is_active INTEGER NOT NULL DEFAULT 0
-            )
-            """)
-
-    cursor.execute("PRAGMA table_info(locations)")
-    loc_columns = {row[1] for row in cursor.fetchall()}
-    if "user_id" not in loc_columns:
-      cursor.execute("ALTER TABLE locations ADD COLUMN user_id INTEGER")
-
-    cursor.execute("PRAGMA table_info(subscriptions)")
-    sub_columns = {row[1] for row in cursor.fetchall()}
-    if "is_active" not in sub_columns:
-      cursor.execute(
-          "ALTER TABLE subscriptions ADD COLUMN is_active INTEGER NOT NULL"
-          " DEFAULT 0"
-      )
-
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON"
-        " locations(user_id, id);"
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Export rider location history to Leaflet HTML map."
     )
-    conn.commit()
-  finally:
-    conn.close()
-
-
-def register_or_get_user(
-    user_id: int, now: datetime
-) -> tuple[bool, bool, bool, datetime]:
-  """ចុះឈ្មោះ User ថ្មីដោយមិនទាន់បើកសិទ្ធិ (is_active=0, paid_until=now) រហូតដល់ Admin approve។"""
-  now_text = now.strftime("%Y-%m-%d %H:%M:%S")
-
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-            INSERT OR IGNORE INTO subscriptions (user_id, started_at, paid_until, is_active)
-            VALUES (?, ?, ?, 0)
-            """,
-        (user_id, now_text, now_text),
+    parser.add_argument(
+        "--user-id",
+        type=int,
+        default=DEFAULT_USER_ID,
+        help="Rider user_id (ប្រើ --all-users ដើម្បីយកទាំងអស់)",
     )
-    is_new_user = cursor.rowcount > 0
-    conn.commit()
-
-    cursor.execute(
-        "SELECT paid_until, is_active FROM subscriptions WHERE user_id = ?",
-        (user_id,),
+    parser.add_argument(
+        "--all-users",
+        action="store_true",
+        help="ទាញទិន្នន័យគ្រប់ user_id ទាំងអស់",
     )
-    row = cursor.fetchone()
-  finally:
-    conn.close()
-
-  if row is None:
-    return is_new_user, False, False, now
-
-  actual_paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-  is_active = int(row[1]) == 1
-  is_time_valid = now < actual_paid_until
-  return is_new_user, is_active, is_time_valid, actual_paid_until
-
-
-def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
-  """ទាញចំនួន Pin សរុប និងកូអរដោនេចុងក្រោយរបស់ user_id។"""
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT COUNT(*) FROM locations WHERE user_id = ?",
-        (user_id,),
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help="ផ្លូវទៅកាន់ឯកសារ SQLite DB",
     )
-    total_pins = int(cursor.fetchone()[0])
-
-    cursor.execute(
-        """
-            SELECT latitude, longitude
-            FROM locations
-            WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-        (user_id,),
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help="Folder រក្សាទុកឯកសារ HTML",
     )
-    last_row = cursor.fetchone()
-    last_lat = float(last_row[0]) if last_row else None
-    last_lon = float(last_row[1]) if last_row else None
-    return total_pins, last_lat, last_lon
-  finally:
-    conn.close()
-
-
-def clear_user_pins_in_db(target_user_id: int) -> int:
-  """លុប Pin ទាំងអស់របស់ target_user_id ចេញពី Table locations ហើយត្រឡប់ចំនួនដែលបានលុប។"""
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT COUNT(*) FROM locations WHERE user_id = ?",
-        (target_user_id,),
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="ឈ្មោះឯកសារ HTML ទិន្នផល",
     )
-    deleted_count = int(cursor.fetchone()[0])
-
-    cursor.execute(
-        "DELETE FROM locations WHERE user_id = ?",
-        (target_user_id,),
-    )
-    conn.commit()
-    return deleted_count
-  finally:
-    conn.close()
-
-
-def get_users_summary_and_page(
-    now: datetime, page: int = 1, page_size: int = 15
-) -> tuple[dict[str, int], list[tuple[int, int, str, int]], int]:
-  page = max(1, page)
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute("""
-            SELECT
-                s.user_id,
-                s.is_active,
-                s.paid_until,
-                COUNT(l.id) AS pin_count
-            FROM subscriptions s
-            LEFT JOIN locations l ON l.user_id = s.user_id
-            GROUP BY s.user_id, s.is_active, s.paid_until
-            ORDER BY s.user_id ASC
-            """)
-    all_rows = cursor.fetchall()
-  finally:
-    conn.close()
-
-  total_users = len(all_rows)
-  active_count = 0
-  pending_or_disabled_count = 0
-  expired_count = 0
-  total_pins_all = 0
-
-  parsed_rows: list[tuple[int, int, str, int]] = []
-  for uid_raw, active_raw, paid_until_str, pins_raw in all_rows:
-    uid = int(uid_raw)
-    is_active = int(active_raw) == 1
-    pins = int(pins_raw)
-    total_pins_all += pins
-
-    try:
-      paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-      paid_dt = now
-
-    if not is_active:
-      pending_or_disabled_count += 1
-    elif now >= paid_dt:
-      expired_count += 1
-    else:
-      active_count += 1
-
-    parsed_rows.append((uid, 1 if is_active else 0, paid_until_str, pins))
-
-  total_pages = max(1, (total_users + page_size - 1) // page_size)
-  safe_page = min(page, total_pages)
-  start_idx = (safe_page - 1) * page_size
-  end_idx = start_idx + page_size
-
-  summary = {
-      "total_users": total_users,
-      "active": active_count,
-      "pending_or_disabled": pending_or_disabled_count,
-      "expired": expired_count,
-      "total_pins": total_pins_all,
-      "page": safe_page,
-  }
-  return summary, parsed_rows[start_idx:end_idx], total_pages
-
-
-def get_single_user_details(
-    target_user_id: int,
-) -> tuple[bool, int, str | None, str | None, int, float | None, float | None]:
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-            SELECT started_at, paid_until, is_active
-            FROM subscriptions
-            WHERE user_id = ?
-            """,
-        (target_user_id,),
-    )
-    sub_row = cursor.fetchone()
-
-    cursor.execute(
-        "SELECT COUNT(*) FROM locations WHERE user_id = ?",
-        (target_user_id,),
-    )
-    total_pins = int(cursor.fetchone()[0])
-
-    cursor.execute(
-        """
-            SELECT latitude, longitude
-            FROM locations
-            WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-        (target_user_id,),
-    )
-    loc_row = cursor.fetchone()
-  finally:
-    conn.close()
-
-  last_lat = float(loc_row[0]) if loc_row else None
-  last_lon = float(loc_row[1]) if loc_row else None
-
-  if sub_row is None:
-    return False, 0, None, None, total_pins, last_lat, last_lon
-
-  return (
-      True,
-      int(sub_row[2]),
-      str(sub_row[0]),
-      str(sub_row[1]),
-      total_pins,
-      last_lat,
-      last_lon,
-  )
-
-
-def set_user_active_status(
-    target_user_id: int, active: bool, now: datetime
-) -> tuple[bool, datetime]:
-  is_active_val = 1 if active else 0
-
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT paid_until FROM subscriptions WHERE user_id = ?",
-        (target_user_id,),
-    )
-    row = cursor.fetchone()
-
-    if row is None:
-      cursor.execute(
-          """
-                INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
-                VALUES (?, ?, ?, ?)
-                """,
-          (
-              target_user_id,
-              now.strftime("%Y-%m-%d %H:%M:%S"),
-              now.strftime("%Y-%m-%d %H:%M:%S"),
-              is_active_val,
-          ),
-      )
-      paid_until = now
-    else:
-      paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-      cursor.execute(
-          """
-                UPDATE subscriptions
-                SET is_active = ?
-                WHERE user_id = ?
-                """,
-          (is_active_val, target_user_id),
-      )
-
-    conn.commit()
-  finally:
-    conn.close()
-
-  return active, paid_until
-
-
-def grant_subscription_days(
-    target_user_id: int, days: int, now: datetime
-) -> datetime:
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT paid_until FROM subscriptions WHERE user_id = ?",
-        (target_user_id,),
-    )
-    row = cursor.fetchone()
-
-    if row is None:
-      base_time = now
-      started_at = now
-    else:
-      current_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-      base_time = current_until if current_until > now else now
-      started_at = None
-
-    new_paid_until = base_time + timedelta(days=days)
-
-    if started_at is not None:
-      cursor.execute(
-          """
-                INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
-                VALUES (?, ?, ?, 1)
-                """,
-          (
-              target_user_id,
-              started_at.strftime("%Y-%m-%d %H:%M:%S"),
-              new_paid_until.strftime("%Y-%m-%d %H:%M:%S"),
-          ),
-      )
-    else:
-      cursor.execute(
-          """
-                UPDATE subscriptions
-                SET paid_until = ?, is_active = 1
-                WHERE user_id = ?
-                """,
-          (new_paid_until.strftime("%Y-%m-%d %H:%M:%S"), target_user_id),
-      )
-
-    conn.commit()
-  finally:
-    conn.close()
-
-  return new_paid_until
-
-
-def save_location_keep_history(
-    user_id: int, lat: float, lon: float, timestamp_str: str
-) -> int:
-  conn = get_db_connection()
-  try:
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-            INSERT INTO locations (user_id, latitude, longitude, timestamp)
-            VALUES (?, ?, ?, ?)
-            """,
-        (user_id, lat, lon, timestamp_str),
-    )
-    cursor.execute(
-        "SELECT COUNT(*) FROM locations WHERE user_id = ?",
-        (user_id,),
-    )
-    total_pins = int(cursor.fetchone()[0])
-    conn.commit()
-    return total_pins
-  finally:
-    conn.close()
-
-
-def format_remaining_time(paid_until: datetime, now: datetime) -> str:
-  remaining = paid_until - now
-  total_seconds = max(0, int(remaining.total_seconds()))
-  remaining_days, remainder = divmod(total_seconds, 24 * 60 * 60)
-  remaining_hours = remainder // 3600
-  if remaining_days > 0:
-    return f"{remaining_days} ថ្ងៃ {remaining_hours} ម៉ោង"
-  return f"{remaining_hours} ម៉ោង"
-
-
-async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
-  if not DB_PATH.exists():
-    return False, f"រកមិនឃើញឯកសារ DB៖ {DB_PATH}"
-  if backup_db_to_telegram is None:
-    return False, "មុខងារ backup_db_to_telegram មិនមានក្នុង db_backup.py"
-
-  async with _backup_lock:
-    try:
-      await asyncio.to_thread(backup_db_to_telegram, DB_PATH, reason, True)
-      return True, "បាន Backup Database ទៅ Telegram ដោយជោគជ័យ។"
-    except Exception as exc:
-      err_msg = f"បរាជ័យក្នុងការ Backup DB៖ {exc}"
-      logger.error("[DB Backup Error] %s", err_msg)
-      return False, err_msg
-
-
-async def scheduled_backup_job(
-    context: ContextTypes.DEFAULT_TYPE | None = None,
-) -> None:
-  global _new_pins_since_backup
-  ok, _ = await trigger_db_backup(reason=f"every_{AUTO_BACKUP_INTERVAL_HOURS:g}h")
-  if ok:
-    async with _backup_lock:
-      _new_pins_since_backup = 0
-
-
-async def maybe_backup_after_location() -> None:
-  global _new_pins_since_backup
-  should_backup = False
-  async with _backup_lock:
-    _new_pins_since_backup += 1
-    if (
-        AUTO_BACKUP_EVERY_PINS > 0
-        and _new_pins_since_backup >= AUTO_BACKUP_EVERY_PINS
-    ):
-      _new_pins_since_backup = 0
-      should_backup = True
-
-  if should_backup:
-    asyncio.create_task(
-        trigger_db_backup(reason=f"every_{AUTO_BACKUP_EVERY_PINS}_pins")
-    )
-
-
-def _background_backup_loop(interval_seconds: float) -> None:
-  while True:
-    threading.Event().wait(interval_seconds)
-    if _bot_loop and not _bot_loop.is_closed():
-      asyncio.run_coroutine_threadsafe(
-          scheduled_backup_job(None),
-          _bot_loop,
-      )
-
-
-async def clearpins_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  """លុប Pin របស់ User ដែលបានកំណត់ និង rebuild ផែនទីរបស់ User នោះឡើងវិញ។"""
-  if not update.message or not update.effective_user:
-    return
-
-  if update.effective_user.id != ADMIN_USER_ID:
-    return
-
-  args = context.args or []
-  if len(args) != 1:
-    await update.message.reply_text(
-        "របៀបប្រើ៖ /clearpins <user_id>",
-        protect_content=True,
-    )
-    return
-
-  try:
-    target_user_id = int(args[0])
-  except ValueError:
-    await update.message.reply_text(
-        "user_id ត្រូវជាលេខ។",
-        protect_content=True,
-    )
-    return
-
-  deleted_count = clear_user_pins_in_db(target_user_id)
-
-  map_status = "មិនបាន rebuild (export_map មិនមាន)"
-  if build_map is not None:
-    async with _map_lock:
-      try:
-        map_file = MAPS_DIR / f"map_{target_user_id}.html"
-        build_map(
-            user_id=target_user_id,
-            db_path=DB_PATH,
-            output_path=map_file,
-            output_dir=MAPS_DIR,
-        )
-        map_status = "បាន Rebuild ផែនទីថ្មីរួចរាល់"
-      except Exception as exc:
-        logger.error(
-            "Failed to rebuild map after clearpins for user %s: %s",
-            target_user_id,
-            exc,
-        )
-        map_status = f"បរាជ័យក្នុងការ Rebuild ផែនទី៖ {exc}"
-
-  await update.message.reply_text(
-      f"🗑️ បានលុប Pin របស់ Account ID <code>{target_user_id}</code> ចំនួន"
-      f" <strong>{deleted_count}</strong> Pin ចេញពី Database។\n"
-      f"🗺️ ស្ថានភាពផែនទី៖ {map_status}",
-      parse_mode="HTML",
-      protect_content=True,
-  )
-
-
-async def backup_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  if not update.message or not update.effective_user:
-    return
-
-  if update.effective_user.id != ADMIN_USER_ID:
-    return
-
-  await update.message.reply_text(
-      "⏳ កំពុងបង្កើត snapshot និងផ្ញើ DB backup ទៅ Telegram...",
-      protect_content=True,
-  )
-  ok, msg = await trigger_db_backup(reason="admin_command")
-  await update.message.reply_text(
-      f"✅ {msg}" if ok else f"❌ {msg}",
-      protect_content=True,
-  )
-
-
-async def users_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  if not update.message or not update.effective_user:
-    return
-
-  if update.effective_user.id != ADMIN_USER_ID:
-    return
-
-  page = 1
-  if context.args:
-    try:
-      page = max(1, int(context.args[0]))
-    except ValueError:
-      await update.message.reply_text(
-          "របៀបប្រើ៖ /users [ទំព័រ] (ឧទាហរណ៍៖ /users 1)",
-          protect_content=True,
-      )
-      return
-
-  now = kh_now()
-  summary, page_rows, total_pages = get_users_summary_and_page(
-      now, page=page, page_size=15
-  )
-
-  if summary["total_users"] == 0:
-    await update.message.reply_text(
-        "មិនទាន់មាន User ណាម្នាក់បានចុះឈ្មោះក្នុងប្រព័ន្ធនៅឡើយទេ។",
-        protect_content=True,
-    )
-    return
-
-  lines: list[str] = [
-      "📋 បញ្ជី User ទាំងអស់ (MotoTrackKhmer)",
-      f"• User សរុប៖ {summary['total_users']} នាក់",
-      (
-          f"• 🟢 កំពុងដំណើរការ៖ {summary['active']} | 🟡 រង់ចាំ/បិទ៖"
-          f" {summary['pending_or_disabled']} | 🔴 ផុតកំណត់៖"
-          f" {summary['expired']}"
-      ),
-      f"• 📍 Pin សរុបទាំងអស់៖ {summary['total_pins']} Pin",
-      f"• ទំព័រ៖ {summary['page']}/{total_pages}",
-      "",
-  ]
-
-  for uid, is_active, paid_until_str, pin_count in page_rows:
-    try:
-      paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-      paid_dt = now
-
-    if is_active != 1:
-      badge = "🟡 Pending/Off"
-    elif now >= paid_dt:
-      badge = "🔴 Expired"
-    else:
-      badge = "🟢 Active"
-
-    lines.append(
-        f"• ID <code>{uid}</code> | {badge} | ដល់ {paid_dt:%Y-%m-%d %H:%M} | 📍"
-        f" {pin_count} Pin"
-    )
-
-  lines.append("\nប្រើ /user &lt;user_id&gt; ដើម្បីមើលព័ត៌មានលម្អិត។")
-
-  await update.message.reply_text(
-      "\n".join(lines),
-      parse_mode="HTML",
-      protect_content=True,
-  )
-
-
-async def user_info_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  if not update.message or not update.effective_user:
-    return
-
-  if update.effective_user.id != ADMIN_USER_ID:
-    return
-
-  args = context.args or []
-  if len(args) != 1:
-    await update.message.reply_text(
-        "របៀបប្រើ៖ /user <user_id>",
-        protect_content=True,
-    )
-    return
-
-  try:
-    target_user_id = int(args[0])
-  except ValueError:
-    await update.message.reply_text(
-        "user_id ត្រូវជាលេខ។",
-        protect_content=True,
-    )
-    return
-
-  now = kh_now()
-  (
-      exists,
-      is_active_val,
-      started_at,
-      paid_until_str,
-      total_pins,
-      last_lat,
-      last_lon,
-  ) = get_single_user_details(target_user_id)
-
-  if not exists and total_pins == 0:
-    await update.message.reply_text(
-        f"រកមិនឃើញទិន្នន័យសម្រាប់ Account ID {target_user_id} ទេ។",
-        protect_content=True,
-    )
-    return
-
-  paid_dt = (
-      datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
-      if paid_until_str
-      else now
-  )
-  is_active = is_active_val == 1
-
-  if not exists:
-    status_text = "⚪ មានតែទីតាំង (គ្មាន Subscription)"
-  elif not is_active:
-    status_text = "🟡 រង់ចាំ Approve ឬ ត្រូវបានបិទ (is_active=0)"
-  elif now >= paid_dt:
-    status_text = "🔴 ផុតកំណត់ហើយ"
-  else:
-    status_text = (
-        f"🟢 កំពុងដំណើរការ (នៅសល់ {format_remaining_time(paid_dt, now)})"
-    )
-
-  map_line = ""
-  if total_pins > 0 and last_lat is not None and last_lon is not None:
-    map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
-    map_line = f"\n• ផែនទីចុងក្រោយ៖ {map_url}"
-
-  coord_line = (
-      f"{last_lat:.6f}, {last_lon:.6f}"
-      if last_lat is not None and last_lon is not None
-      else "មិនទាន់មាន"
-  )
-
-  await update.message.reply_text(
-      f"👤 ព័ត៌មាន User ID: <code>{target_user_id}</code>\n"
-      f"• ស្ថានភាព៖ {status_text}\n"
-      f"• ចាប់ផ្តើម៖ {started_at or 'មិនទាន់មាន'}\n"
-      f"• ផុតកំណត់៖ {paid_dt:%Y-%m-%d %H:%M}\n"
-      f"• Pin សរុប៖ {total_pins} Pin\n"
-      f"• កូអរដោនេចុងក្រោយ៖ {coord_line}{map_line}",
-      parse_mode="HTML",
-      protect_content=True,
-  )
-
-
-async def disable_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  if not update.message or not update.effective_user:
-    return
-
-  if update.effective_user.id != ADMIN_USER_ID:
-    return
-
-  args = context.args or []
-  if len(args) != 1:
-    await update.message.reply_text(
-        "របៀបប្រើ៖ /disable <user_id>",
-        protect_content=True,
-    )
-    return
-
-  try:
-    target_user_id = int(args[0])
-  except ValueError:
-    await update.message.reply_text(
-        "user_id ត្រូវជាលេខ។",
-        protect_content=True,
-    )
-    return
-
-  _, paid_until = set_user_active_status(
-      target_user_id, active=False, now=kh_now()
-  )
-  await update.message.reply_text(
-      f"⛔ បានបិទ Account ID {target_user_id} រួចរាល់។\n"
-      f"• ថ្ងៃផុតកំណត់ដែលរក្សាទុក៖ {paid_until:%Y-%m-%d %H:%M}",
-      protect_content=True,
-  )
-
-
-async def enable_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  if not update.message or not update.effective_user:
-    return
-
-  if update.effective_user.id != ADMIN_USER_ID:
-    return
-
-  args = context.args or []
-  if len(args) != 1:
-    await update.message.reply_text(
-        "របៀបប្រើ៖ /enable <user_id>",
-        protect_content=True,
-    )
-    return
-
-  try:
-    target_user_id = int(args[0])
-  except ValueError:
-    await update.message.reply_text(
-        "user_id ត្រូវជាលេខ។",
-        protect_content=True,
-    )
-    return
-
-  _, paid_until = set_user_active_status(
-      target_user_id, active=True, now=kh_now()
-  )
-  await update.message.reply_text(
-      f"✅ បានបើក Account ID {target_user_id} ឱ្យដំណើរការវិញរួចរាល់។\n"
-      f"• សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M}",
-      protect_content=True,
-  )
-
-
-async def status_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  if not update.message or not update.effective_user:
-    return
-
-  user_id = update.effective_user.id
-  now = kh_now()
-  allowed, is_pending_or_disabled, paid_until = check_user_access(user_id, now)
-  total_pins, _, _ = get_user_location_stats(user_id)
-
-  if paid_until is None or is_pending_or_disabled:
-    until_text = (
-        f"{paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)"
-        if paid_until is not None
-        else "មិនទាន់មាន"
-    )
-    await update.message.reply_text(
-        f"🆔 Account ID: {user_id}\n"
-        f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin\n"
-        f"⏳ សុពលភាព៖ {until_text}\n"
-        f"📍 Pin សរុប៖ {total_pins} Pin\n"
-        f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
-        f"ដើម្បីបើកប្រើប្រាស់។",
-        protect_content=True,
-    )
-    return
-
-  if allowed:
-    rem_text = format_remaining_time(paid_until, now)
-    await update.message.reply_text(
-        f"🆔 Account ID: {user_id}\n"
-        f"🟢 ស្ថានភាព៖ កំពុងដំណើរការ\n"
-        f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-        f"📅 នៅសល់៖ {rem_text}\n"
-        f"📍 Pin សរុប៖ {total_pins} Pin\n"
-        f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}",
-        protect_content=True,
-    )
-  else:
-    await update.message.reply_text(
-        f"🆔 Account ID: {user_id}\n"
-        f"🔴 ស្ថានភាព៖ ផុតកំណត់នៅ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-        f"📍 Pin សរុប៖ {total_pins} Pin\n"
-        f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់។",
-        protect_content=True,
-    )
-
-
-async def start_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  if not update.message or not update.effective_user:
-    return
-
-  user_id = update.effective_user.id
-  now = kh_now()
-  is_new_user, is_active, is_time_valid, paid_until = register_or_get_user(
-      user_id, now
-  )
-  total_pins, last_lat, last_lon = get_user_location_stats(user_id)
-
-  keyboard = ReplyKeyboardMarkup(
-      [[KeyboardButton("📍 ផ្ញើទីតាំងបច្ចុប្បន្ន", request_location=True)]],
-      resize_keyboard=True,
-  )
-
-  map_line = ""
-  if total_pins > 0 and last_lat is not None and last_lon is not None:
-    map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
-    map_line = f"\n🗺️ ផែនទីចុងក្រោយ៖ {map_url}"
-
-  header = (
-      "សួស្តី! 👋 សូមស្វាគមន៍មកកាន់ MotoTrackKhmer!"
-      if is_new_user
-      else "សួស្តីត្រឡប់មកវិញ! 👋 ទិន្នន័យរបស់អ្នកត្រូវបានរក្សាទុកដដែល។"
-  )
-
-  if is_active and is_time_valid:
-    remaining_text = format_remaining_time(paid_until, now)
-    message = (
-        f"{header}\n\n"
-        f"🆔 Account ID: {user_id}\n"
-        f"🟢 ស្ថានភាព៖ បាន Approve និងកំពុងដំណើរការ។\n"
-        f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-        f"📅 នៅសល់៖ {remaining_text}\n"
-        f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n"
-        f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}\n\n"
-        f"សូមចុចប៊ូតុងខាងក្រោម ដើម្បីផ្ញើទីតាំង GPS។"
-    )
-  elif not is_active:
-    message = (
-        f"{header}\n\n"
-        f"🆔 Account ID: {user_id}\n"
-        f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin។\n"
-        f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
-        f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
-        f"ដើម្បីបើកសិទ្ធិប្រើប្រាស់។"
-    )
-  else:
-    message = (
-        f"{header}\n\n"
-        f"🆔 Account ID: {user_id}\n"
-        f"🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។\n"
-        f"📅 ផុតកំណត់នៅ៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-        f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
-        f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
-    )
-
-  await update.message.reply_text(
-      message,
-      reply_markup=keyboard,
-      protect_content=True,
-  )
-
-
-async def approve_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  if not update.message or not update.effective_user:
-    return
-
-  if update.effective_user.id != ADMIN_USER_ID:
-    return
-
-  args = context.args or []
-  if len(args) != 2:
-    await update.message.reply_text(
-        "របៀបប្រើ៖ /approve <user_id> <days>",
-        protect_content=True,
-    )
-    return
-
-  try:
-    target_user_id = int(args[0])
-    days = int(args[1])
-  except ValueError:
-    await update.message.reply_text(
-        "user_id និង days ត្រូវជាលេខ។",
-        protect_content=True,
-    )
-    return
-
-  new_until = grant_subscription_days(target_user_id, days, kh_now())
-  await update.message.reply_text(
-      f"✅ បាន Approve {days} ថ្ងៃឱ្យ Account ID {target_user_id} រួចរាល់។\n"
-      f"សុពលភាពដល់៖ {new_until:%Y-%m-%d %H:%M}",
-      protect_content=True,
-  )
-
-
-async def handle_location(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-  if (
-      not update.message
-      or not update.message.location
-      or not update.effective_user
-  ):
-    return
-
-  user_id = update.effective_user.id
-  lat = update.message.location.latitude
-  lon = update.message.location.longitude
-  now = kh_now()
-  now_str = now.strftime("%Y-%m-%d %H:%M:%S")
-
-  register_or_get_user(user_id, now)
-  allowed, is_pending_or_disabled, paid_until = check_user_access(user_id, now)
-
-  if not allowed:
-    if is_pending_or_disabled:
-      message = (
-          f"🟡 គណនីរបស់អ្នក (Account ID: {user_id}) មិនទាន់បាន Approve ពី"
-          f" Admin ទេ។\n\n"
-          f"សូមផ្ញើ Account ID ({user_id}) និងវិក្កយបត្រ (បើមាន) ទៅកាន់ Admin "
-          f"{ADMIN_USERNAME} ដើម្បីបើកប្រើប្រាស់សេវា MotoTrackKhmer៖\n"
-          f"• ម៉ូតូ៖ $2.99\n"
-          f"• កង់បី៖ $2.99\n"
-          f"• ឡាន៖ $4.99"
-      )
-    else:
-      message = (
-          f"⏳ រយៈពេលប្រើប្រាស់របស់អ្នកបានផុតកំណត់ហើយ "
-          f"(ផុតនៅ៖ {paid_until:%Y-%m-%d %H:%M})។\n\n"
-          f"សូមស្កេន KHQR ដើម្បីទូទាត់សេវា MotoTrackKhmer៖\n"
-          f"• ម៉ូតូ៖ $2.99\n"
-          f"• កង់បី៖ $2.99\n"
-          f"• ឡាន៖ $4.99\n\n"
-          f"បន្ទាប់ពីបង់រួច សូមផ្ញើវិក្កយបត្រ "
-          f"និង Account ID ({user_id}) មកកាន់ Admin {ADMIN_USERNAME}។"
-      )
-
-    if KHQR_PATH.exists():
-      with open(KHQR_PATH, "rb") as photo:
-        await update.message.reply_photo(
-            photo=photo,
-            caption=message,
-            protect_content=True,
-        )
-    else:
-      await update.message.reply_text(message, protect_content=True)
-    return
-
-  # រក្សាទុក Location
-  total_pins = save_location_keep_history(user_id, lat, lon, now_str)
-
-  # បង្កើត Map HTML ដោយផ្គូផ្គង signature ជាមួយ export_map.py
-  if build_map is not None:
-    async with _map_lock:
-      try:
-        map_file = MAPS_DIR / f"map_{user_id}.html"
-        build_map(
-            user_id=user_id,
-            db_path=DB_PATH,
-            output_path=map_file,
-            output_dir=MAPS_DIR,
-        )
-      except Exception as exc:
-        logger.error("Failed to build map for user %s: %s", user_id, exc)
-
-  map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
-  rem_text = format_remaining_time(paid_until, now)
-
-  await update.message.reply_text(
-      f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ!📍 (Pin សរុប៖ {total_pins})\n"
-      f"🕒 ម៉ោង៖ {now_str}\n"
-      f"⏳ សុពលភាពនៅសល់៖ {rem_text}\n\n"
-      f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
-      protect_content=True,
-  )
-
-  await maybe_backup_after_location()
-
-
-def main() -> None:
-  global _bot_loop
-  token = os.environ.get("BOT_TOKEN")
-  if not token:
-    logger.error("No BOT_TOKEN provided in environment variables.")
-    return
-
-  # ១. ធានាថា DB ត្រូវបង្កើត និង Auto-restore បើទទេ
-  init_db()
-  auto_restore_db_if_empty(DB_PATH, SEED_DB_PATH, token)
-
-  # ២. បង្កើត Telegram Application
-  application = ApplicationBuilder().token(token).build()
-
-  # Add Handlers
-  application.add_handler(CommandHandler("start", start_command))
-  application.add_handler(CommandHandler("status", status_command))
-  application.add_handler(CommandHandler("approve", approve_command))
-  application.add_handler(CommandHandler("enable", enable_command))
-  application.add_handler(CommandHandler("disable", disable_command))
-  application.add_handler(CommandHandler("clearpins", clearpins_command))
-  application.add_handler(CommandHandler("users", users_command))
-  application.add_handler(CommandHandler("user", user_info_command))
-  application.add_handler(CommandHandler("backup", backup_command))
-  application.add_handler(MessageHandler(filters.LOCATION, handle_location))
-
-  # ៣. រៀបចំ Background Backup Task
-  if application.job_queue:
-    application.job_queue.run_repeating(
-        scheduled_backup_job,
-        interval=AUTO_BACKUP_INTERVAL_HOURS * 3600,
-        first=300,
-    )
-  else:
-    t = threading.Thread(
-        target=_background_backup_loop,
-        args=(AUTO_BACKUP_INTERVAL_HOURS * 3600,),
-        daemon=True,
-    )
-    t.start()
-
-  # ៤. រត់ Flask web server ក្នុង Background Thread សម្រាប់ render map លើ Render
-  port = int(os.environ.get("PORT", "10000"))
-  flask_thread = threading.Thread(
-      target=lambda: flask_app.run(
-          host="0.0.0.0", port=port, use_reloader=False
-      ),
-      daemon=True,
-  )
-  flask_thread.start()
-
-  logger.info("Starting MotoTrackKhmer Bot...")
-  application.run_polling(drop_pending_updates=True)
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-  main()
+    args = parse_args()
+    target_user = None if args.all_users else args.user_id
+    generated = build_map(
+        user_id=target_user,
+        db_path=args.db,
+        output_path=args.out,
+        output_dir=args.out_dir,
+    )
+    print(f"បានបង្កើតផែនទីដោយជោគជ័យ៖ {generated}")
