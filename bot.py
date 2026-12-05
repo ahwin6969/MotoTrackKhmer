@@ -8,9 +8,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from flask import Flask, abort, jsonify, request, send_from_directory
-from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -48,7 +55,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("MotoTrackKhmer")
 
-# កំណត់ Path ទៅកាន់ /var/data លើ Render Persistent Disk
 DB_PATH = Path(os.environ.get("DB_PATH", "/var/data/tada_rider_map.db"))
 SEED_DB_PATH = Path(os.environ.get("SEED_DB_PATH", "seed_backup.db"))
 MAPS_DIR = Path(os.environ.get("MAPS_DIR", "/var/data/maps"))
@@ -75,6 +81,7 @@ KH_TZ = timezone(timedelta(hours=7))
 
 AUTO_BACKUP_EVERY_PINS = int(os.environ.get("AUTO_BACKUP_EVERY_PINS", "25"))
 AUTO_BACKUP_INTERVAL_HOURS = float(os.environ.get("AUTO_BACKUP_INTERVAL_HOURS", "6"))
+EXPIRY_REMINDER_HOURS = float(os.environ.get("EXPIRY_REMINDER_HOURS", "24"))
 AUTO_RESTORE_ON_START = os.environ.get("AUTO_RESTORE_ON_START", "1").strip().lower() in {
     "1",
     "true",
@@ -86,16 +93,15 @@ _backup_lock = asyncio.Lock()
 _map_lock = asyncio.Lock()
 _db_write_lock = threading.Lock()
 _new_pins_since_backup = 0
+_bot_app = None
 _bot_loop: asyncio.AbstractEventLoop | None = None
 
 MAP_FILE_PATTERN = re.compile(r"^map_\d+\.html$")
-
-# Initialize Flask App
 flask_app = Flask(__name__)
 
 
 def kh_now() -> datetime:
-    """ត្រឡប់ម៉ោងបច្ចុប្បន្ននៅកម្ពុជា (UTC+7) ជា naive datetime សម្រាប់រក្សាទុកក្នុង DB។"""
+    """ត្រឡប់ម៉ោងបច្ចុប្បន្ននៅកម្ពុជា (UTC+7) ជា naive datetime។"""
     return datetime.now(timezone.utc).astimezone(KH_TZ).replace(tzinfo=None)
 
 
@@ -106,7 +112,6 @@ def get_db_connection() -> sqlite3.Connection:
 
 
 def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
-    """ទាញចំនួន Pin ដែលនៅសល់ (មិនរាប់បញ្ចូល Pin ដែលបានលុប) និងកូអរដោនេចុងក្រោយរបស់ user_id។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -141,7 +146,6 @@ def delete_single_pin_from_db(
     lon: float | None = None,
     timestamp_str: str | None = None,
 ) -> tuple[bool, int]:
-    """លុប Pin មួយជួរចេញពី table locations ក្នុង DB ហើយត្រឡប់ (បានលុបឬទេ, Pin ដែលនៅសល់)។"""
     with _db_write_lock:
         conn = get_db_connection()
         try:
@@ -192,7 +196,6 @@ def delete_single_pin_from_db(
                     deleted = int(cursor.rowcount)
 
             conn.commit()
-
             cursor.execute(
                 "SELECT COUNT(*) FROM locations WHERE user_id = ?",
                 (user_id,),
@@ -203,8 +206,23 @@ def delete_single_pin_from_db(
             conn.close()
 
 
+def delete_user_pins(user_id: int) -> int:
+    with _db_write_lock:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "DELETE FROM locations WHERE user_id = ?",
+                (user_id,),
+            )
+            deleted_count = int(cursor.rowcount)
+            conn.commit()
+            return deleted_count
+        finally:
+            conn.close()
+
+
 def rebuild_user_map_sync(user_id: int) -> None:
-    """បង្កើត/ធ្វើបច្ចុប្បន្នភាព Map HTML ផ្អែកលើ Pin ដែលនៅសល់ក្នុង DB (sync សម្រាប់ Flask)។"""
     if build_map is None:
         return
     try:
@@ -217,6 +235,28 @@ def rebuild_user_map_sync(user_id: int) -> None:
         )
     except Exception as exc:
         logger.error("Failed to rebuild map for user %s: %s", user_id, exc)
+
+
+async def rebuild_user_map(user_id: int) -> None:
+    if build_map is None:
+        return
+    async with _map_lock:
+        try:
+            map_file = MAPS_DIR / f"map_{user_id}.html"
+            await asyncio.to_thread(
+                build_map,
+                user_id=user_id,
+                db_path=DB_PATH,
+                output_path=map_file,
+                output_dir=MAPS_DIR,
+            )
+        except Exception as exc:
+            logger.error("Failed to build map for user %s: %s", user_id, exc)
+
+
+def _schedule_async_on_bot_loop(coro) -> None:
+    if _bot_loop and not _bot_loop.is_closed():
+        asyncio.run_coroutine_threadsafe(coro, _bot_loop)
 
 
 @flask_app.route("/")
@@ -284,6 +324,32 @@ def api_delete_pin():
     ), (200 if deleted else 404)
 
 
+@flask_app.route("/api/clear-pins", methods=["POST"])
+def api_clear_pins():
+    data = request.get_json(silent=True) or {}
+    raw_user_id = data.get("user_id")
+    if raw_user_id is None:
+        return jsonify({"ok": False, "error": "missing user_id"}), 400
+
+    try:
+        target_user_id = int(raw_user_id)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "invalid user_id"}), 400
+
+    deleted_count = delete_user_pins(target_user_id)
+    rebuild_user_map_sync(target_user_id)
+
+    return jsonify(
+        {
+            "ok": True,
+            "user_id": target_user_id,
+            "deleted_count": deleted_count,
+            "remaining_pins": 0,
+            "message": f"បានលុប Pin ទាំងអស់ ({deleted_count} Pin) ចេញពី Database រួចរាល់",
+        }
+    ), 200
+
+
 @flask_app.route("/maps/<path:filename>")
 def serve_map(filename):
     if not MAP_FILE_PATTERN.match(filename):
@@ -303,7 +369,6 @@ def serve_map_root(filename):
 
 
 def db_has_data(db_path: Path) -> bool:
-    """ពិនិត្យថា Database មានទិន្នន័យ subscriptions ឬ locations រួចហើយឬនៅ។"""
     if not db_path.exists():
         return False
 
@@ -335,7 +400,6 @@ def db_has_data(db_path: Path) -> bool:
 
 
 def auto_restore_db_if_empty(target_db: Path, seed_db: Path, token: str) -> None:
-    """ស្តារ DB ពី file seed/backup ក្នុង repo ជាមុន បើគ្មានទើបសាកពី Telegram។"""
     if not AUTO_RESTORE_ON_START or db_has_data(target_db):
         return
 
@@ -362,7 +426,6 @@ def auto_restore_db_if_empty(target_db: Path, seed_db: Path, token: str) -> None
 
 
 def init_db() -> None:
-    """បង្កើត table, column និង index ដើម្បីធានាថា DB មានទម្រង់ពេញលេញ។"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     MAPS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -390,7 +453,8 @@ def init_db() -> None:
                 user_id INTEGER PRIMARY KEY,
                 started_at TEXT NOT NULL,
                 paid_until TEXT NOT NULL,
-                is_active INTEGER NOT NULL DEFAULT 0
+                is_active INTEGER NOT NULL DEFAULT 0,
+                reminded_for_until TEXT
             )
             """
         )
@@ -406,6 +470,10 @@ def init_db() -> None:
             cursor.execute(
                 "ALTER TABLE subscriptions ADD COLUMN is_active INTEGER NOT NULL DEFAULT 0"
             )
+        if "reminded_for_until" not in sub_columns:
+            cursor.execute(
+                "ALTER TABLE subscriptions ADD COLUMN reminded_for_until TEXT"
+            )
 
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_locations_user_id_id ON locations(user_id, id);"
@@ -416,7 +484,6 @@ def init_db() -> None:
 
 
 def register_or_get_user(user_id: int, now: datetime) -> tuple[bool, bool, bool, datetime]:
-    """ចុះឈ្មោះ User ថ្មីដោយមិនទាន់បើកសិទ្ធិ (is_active=0, paid_until=now) រហូតដល់ Admin approve។"""
     now_text = now.strftime("%Y-%m-%d %H:%M:%S")
 
     with _db_write_lock:
@@ -448,41 +515,6 @@ def register_or_get_user(user_id: int, now: datetime) -> tuple[bool, bool, bool,
     is_active = int(row[1]) == 1
     is_time_valid = now < actual_paid_until
     return is_new_user, is_active, is_time_valid, actual_paid_until
-
-
-def delete_user_pins(user_id: int) -> int:
-    """លុប Pin ទាំងអស់របស់ user_id ពី DB ហើយត្រឡប់ចំនួន Pin ដែលបានលុប។"""
-    with _db_write_lock:
-        conn = get_db_connection()
-        try:
-            cursor = conn.cursor()
-            cursor.execute(
-                "DELETE FROM locations WHERE user_id = ?",
-                (user_id,),
-            )
-            deleted_count = int(cursor.rowcount)
-            conn.commit()
-            return deleted_count
-        finally:
-            conn.close()
-
-
-async def rebuild_user_map(user_id: int) -> None:
-    """បង្កើត/ធ្វើបច្ចុប្បន្នភាព Map HTML ផ្អែកលើ Pin ដែលនៅសល់ក្នុង DB។"""
-    if build_map is None:
-        return
-    async with _map_lock:
-        try:
-            map_file = MAPS_DIR / f"map_{user_id}.html"
-            await asyncio.to_thread(
-                build_map,
-                user_id=user_id,
-                db_path=DB_PATH,
-                output_path=map_file,
-                output_dir=MAPS_DIR,
-            )
-        except Exception as exc:
-            logger.error("Failed to build map for user %s: %s", user_id, exc)
 
 
 def get_users_summary_and_page(
@@ -700,27 +732,28 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
                 started_at = None
 
             new_paid_until = base_time + timedelta(days=days)
+            new_until_str = new_paid_until.strftime("%Y-%m-%d %H:%M:%S")
 
             if started_at is not None:
                 cursor.execute(
                     """
-                    INSERT INTO subscriptions (user_id, started_at, paid_until, is_active)
-                    VALUES (?, ?, ?, 1)
+                    INSERT INTO subscriptions (user_id, started_at, paid_until, is_active, reminded_for_until)
+                    VALUES (?, ?, ?, 1, NULL)
                     """,
                     (
                         target_user_id,
                         started_at.strftime("%Y-%m-%d %H:%M:%S"),
-                        new_paid_until.strftime("%Y-%m-%d %H:%M:%S"),
+                        new_until_str,
                     ),
                 )
             else:
                 cursor.execute(
                     """
                     UPDATE subscriptions
-                    SET paid_until = ?, is_active = 1
+                    SET paid_until = ?, is_active = 1, reminded_for_until = NULL
                     WHERE user_id = ?
                     """,
-                    (new_paid_until.strftime("%Y-%m-%d %H:%M:%S"), target_user_id),
+                    (new_until_str, target_user_id),
                 )
 
             conn.commit()
@@ -765,6 +798,103 @@ def format_remaining_time(paid_until: datetime, now: datetime) -> str:
     return f"{remaining_hours} ម៉ោង"
 
 
+def build_admin_user_keyboard(target_user_id: int, is_active: bool) -> InlineKeyboardMarkup:
+    toggle_btn = (
+        InlineKeyboardButton("⛔ បិទ (Disable)", callback_data=f"adm:off:{target_user_id}")
+        if is_active
+        else InlineKeyboardButton("✅ បើក (Enable)", callback_data=f"adm:on:{target_user_id}")
+    )
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("➕ 7 ថ្ងៃ", callback_data=f"adm:add7:{target_user_id}"),
+                InlineKeyboardButton("➕ 30 ថ្ងៃ", callback_data=f"adm:add30:{target_user_id}"),
+            ],
+            [
+                toggle_btn,
+                InlineKeyboardButton("🗺️ Rebuild Map", callback_data=f"adm:map:{target_user_id}"),
+            ],
+            [
+                InlineKeyboardButton("🗑️ Clear Pins", callback_data=f"adm:clear:{target_user_id}"),
+            ],
+        ]
+    )
+
+
+async def notify_admin(text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
+    if _bot_app is None:
+        return
+    try:
+        await _bot_app.bot.send_message(
+            chat_id=ADMIN_USER_ID,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        logger.warning("Failed to send admin notification: %s", exc)
+
+
+async def check_and_send_expiry_reminders(context: ContextTypes.DEFAULT_TYPE | None = None) -> None:
+    """ផ្ញើសាររំលឹកទៅ User មុនថ្ងៃផុតកំណត់ (តាម EXPIRY_REMINDER_HOURS)។"""
+    if _bot_app is None:
+        return
+
+    now = kh_now()
+    window_end = now + timedelta(hours=EXPIRY_REMINDER_HOURS)
+
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT user_id, paid_until, reminded_for_until
+            FROM subscriptions
+            WHERE is_active = 1
+            """
+        )
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    for uid_raw, paid_until_str, reminded_for in rows:
+        uid = int(uid_raw)
+        if reminded_for == paid_until_str:
+            continue
+        try:
+            paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+
+        if now < paid_dt <= window_end:
+            rem_text = format_remaining_time(paid_dt, now)
+            try:
+                await _bot_app.bot.send_message(
+                    chat_id=uid,
+                    text=(
+                        f"⏳ <b>ជូនដំណឹងមុនផុតកំណត់ (MotoTrackKhmer)</b>\n"
+                        f"• សុពលភាពរបស់អ្នកនឹងផុតនៅ៖ <code>{paid_dt:%Y-%m-%d %H:%M}</code>\n"
+                        f"• នៅសល់ប្រមាណ៖ <b>{rem_text}</b>\n"
+                        f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តសេវាកម្មដោយមិនរអាក់រអួល។"
+                    ),
+                    parse_mode="HTML",
+                    protect_content=True,
+                )
+                with _db_write_lock:
+                    c2 = get_db_connection()
+                    try:
+                        c2.execute(
+                            "UPDATE subscriptions SET reminded_for_until = ? WHERE user_id = ?",
+                            (paid_until_str, uid),
+                        )
+                        c2.commit()
+                    finally:
+                        c2.close()
+            except Exception as exc:
+                logger.warning("Failed to send expiry reminder to %s: %s", uid, exc)
+
+
 async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
     if not DB_PATH.exists():
         return False, f"រកមិនឃើញឯកសារ DB៖ {DB_PATH}"
@@ -787,6 +917,7 @@ async def scheduled_backup_job(context: ContextTypes.DEFAULT_TYPE | None = None)
     if ok:
         async with _backup_lock:
             _new_pins_since_backup = 0
+    await check_and_send_expiry_reminders(context)
 
 
 async def maybe_backup_after_location() -> None:
@@ -814,10 +945,81 @@ def _background_backup_loop(interval_seconds: float) -> None:
             )
 
 
+async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+
+    if query.from_user.id != ADMIN_USER_ID:
+        await query.answer("សម្រាប់ Admin ប៉ុណ្ណោះ", show_alert=True)
+        return
+
+    parts = query.data.split(":")
+    if len(parts) != 3 or parts[0] != "adm":
+        return
+
+    action, raw_uid = parts[1], parts[2]
+    try:
+        target_user_id = int(raw_uid)
+    except ValueError:
+        await query.answer("User ID មិនត្រឹមត្រូវ", show_alert=True)
+        return
+
+    now = kh_now()
+    if action == "add7":
+        new_until = grant_subscription_days(target_user_id, 7, now)
+        await query.answer("បានបន្ថែម 7 ថ្ងៃ", show_alert=False)
+        await query.message.reply_text(
+            f"✅ បានបន្ថែម <b>7 ថ្ងៃ</b> ឱ្យ ID <code>{target_user_id}</code>\n• ដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+        )
+    elif action == "add30":
+        new_until = grant_subscription_days(target_user_id, 30, now)
+        await query.answer("បានបន្ថែម 30 ថ្ងៃ", show_alert=False)
+        await query.message.reply_text(
+            f"✅ បានបន្ថែម <b>30 ថ្ងៃ</b> ឱ្យ ID <code>{target_user_id}</code>\n• ដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+        )
+    elif action == "on":
+        _, paid_until = set_user_active_status(target_user_id, True, now)
+        await query.answer("បានបើក Account", show_alert=False)
+        await query.message.reply_text(
+            f"✅ បានបើក Account <code>{target_user_id}</code> (ដល់ <code>{paid_until:%Y-%m-%d %H:%M}</code>)",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, True),
+        )
+    elif action == "off":
+        _, paid_until = set_user_active_status(target_user_id, False, now)
+        await query.answer("បានបិទ Account", show_alert=False)
+        await query.message.reply_text(
+            f"⛔ បានបិទ Account <code>{target_user_id}</code> (ដល់ <code>{paid_until:%Y-%m-%d %H:%M}</code>)",
+            parse_mode="HTML",
+            reply_markup=build_admin_user_keyboard(target_user_id, False),
+        )
+    elif action == "map":
+        await rebuild_user_map(target_user_id)
+        rem, _, _ = get_user_location_stats(target_user_id)
+        await query.answer("បាន Rebuild Map", show_alert=False)
+        await query.message.reply_text(
+            f"🗺️ បានបង្កើត Map ថ្មីឱ្យ ID <code>{target_user_id}</code> (Pin នៅសល់៖ <b>{rem} Pin</b>)\n"
+            f"{MAP_BASE_URL}/maps/map_{target_user_id}.html",
+            parse_mode="HTML",
+        )
+    elif action == "clear":
+        deleted = delete_user_pins(target_user_id)
+        await rebuild_user_map(target_user_id)
+        await query.answer(f"បានលុប {deleted} Pin", show_alert=False)
+        await query.message.reply_text(
+            f"🗑️ បានលុប Pin ចំនួន <b>{deleted} Pin</b> របស់ ID <code>{target_user_id}</code> (Pin នៅសល់៖ <b>0 Pin</b>)",
+            parse_mode="HTML",
+        )
+
+
 async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
-
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
@@ -835,7 +1037,6 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
-
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
@@ -886,7 +1087,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"• ID <code>{uid}</code> | {badge} | ដល់ {paid_dt:%Y-%m-%d %H:%M} | 📍 នៅសល់ {pin_count} Pin"
         )
 
-    lines.append("\nប្រើ /user &lt;user_id&gt; ដើម្បីមើលព័ត៌មានលម្អិត។")
+    lines.append("\nប្រើ /user &lt;user_id&gt; ដើម្បីមើលព័ត៌មានលម្អិត និងប៊ូតុងគ្រប់គ្រង។")
 
     await update.message.reply_text(
         "\n".join(lines),
@@ -898,7 +1099,6 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
-
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
@@ -966,12 +1166,12 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"• Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
         f"• កូអរដោនេចុងក្រោយ៖ {coord_line}{map_line}",
         parse_mode="HTML",
+        reply_markup=build_admin_user_keyboard(target_user_id, is_active),
         protect_content=True,
     )
 
 
 async def clear_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """លុប Pin ដែលមាន ហើយ update ចំនួន Pin ដែលនៅសល់ (0 Pin) និងផែនទីភ្លាមៗ។"""
     if not update.message or not update.effective_user:
         return
 
@@ -1012,25 +1212,18 @@ async def clear_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
-
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
     args = context.args or []
     if len(args) != 1:
-        await update.message.reply_text(
-            "របៀបប្រើ៖ /disable <user_id>",
-            protect_content=True,
-        )
+        await update.message.reply_text("របៀបប្រើ៖ /disable <user_id>", protect_content=True)
         return
 
     try:
         target_user_id = int(args[0])
     except ValueError:
-        await update.message.reply_text(
-            "user_id ត្រូវជាលេខ។",
-            protect_content=True,
-        )
+        await update.message.reply_text("user_id ត្រូវជាលេខ។", protect_content=True)
         return
 
     _, paid_until = set_user_active_status(target_user_id, active=False, now=kh_now())
@@ -1044,25 +1237,18 @@ async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
-
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
     args = context.args or []
     if len(args) != 1:
-        await update.message.reply_text(
-            "របៀបប្រើ៖ /enable <user_id>",
-            protect_content=True,
-        )
+        await update.message.reply_text("របៀបប្រើ៖ /enable <user_id>", protect_content=True)
         return
 
     try:
         target_user_id = int(args[0])
     except ValueError:
-        await update.message.reply_text(
-            "user_id ត្រូវជាលេខ។",
-            protect_content=True,
-        )
+        await update.message.reply_text("user_id ត្រូវជាលេខ។", protect_content=True)
         return
 
     _, paid_until = set_user_active_status(target_user_id, active=True, now=kh_now())
@@ -1125,6 +1311,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     user_id = update.effective_user.id
+    full_name = update.effective_user.full_name or "User"
     now = kh_now()
     is_new_user, is_active, is_time_valid, paid_until = register_or_get_user(user_id, now)
     remaining_pins, last_lat, last_lon = get_user_location_stats(user_id)
@@ -1182,49 +1369,49 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         protect_content=True,
     )
 
+    if is_new_user and user_id != ADMIN_USER_ID:
+        await notify_admin(
+            f"🆕 <b>User ថ្មីចុះឈ្មោះ</b>\n"
+            f"• ឈ្មោះ៖ <b>{full_name}</b>\n"
+            f"• User ID៖ <code>{user_id}</code>\n"
+            f"• ម៉ោង៖ <code>{now:%Y-%m-%d %H:%M:%S}</code>",
+            reply_markup=build_admin_user_keyboard(user_id, False),
+        )
+
 
 async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
-
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
     args = context.args or []
     if len(args) != 2:
-        await update.message.reply_text(
-            "របៀបប្រើ៖ /approve <user_id> <days>",
-            protect_content=True,
-        )
+        await update.message.reply_text("របៀបប្រើ៖ /approve <user_id> <days>", protect_content=True)
         return
 
     try:
         target_user_id = int(args[0])
         days = int(args[1])
     except ValueError:
-        await update.message.reply_text(
-            "user_id និង days ត្រូវជាលេខ។",
-            protect_content=True,
-        )
+        await update.message.reply_text("user_id និង days ត្រូវជាលេខ។", protect_content=True)
         return
 
     new_until = grant_subscription_days(target_user_id, days, kh_now())
     await update.message.reply_text(
         f"✅ បាន Approve {days} ថ្ងៃឱ្យ Account ID {target_user_id} រួចរាល់។\n"
         f"សុពលភាពដល់៖ {new_until:%Y-%m-%d %H:%M}",
+        reply_markup=build_admin_user_keyboard(target_user_id, True),
         protect_content=True,
     )
 
 
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if (
-        not update.message
-        or not update.message.location
-        or not update.effective_user
-    ):
+    if not update.message or not update.message.location or not update.effective_user:
         return
 
     user_id = update.effective_user.id
+    full_name = update.effective_user.full_name or "User"
     lat = update.message.location.latitude
     lon = update.message.location.longitude
     now = kh_now()
@@ -1264,6 +1451,15 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 )
         else:
             await update.message.reply_text(message, protect_content=True)
+
+        if user_id != ADMIN_USER_ID:
+            await notify_admin(
+                f"⏳ <b>User ផ្ញើទីតាំង (មិនទាន់ Active / ផុតកំណត់)</b>\n"
+                f"• ឈ្មោះ៖ <b>{full_name}</b>\n"
+                f"• User ID៖ <code>{user_id}</code>\n"
+                f"• កូអរដោនេ៖ <code>{lat:.6f}, {lon:.6f}</code>",
+                reply_markup=build_admin_user_keyboard(user_id, False),
+            )
         return
 
     remaining_pins = save_location_keep_history(user_id, lat, lon, now_str)
@@ -1284,7 +1480,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 def main() -> None:
-    global _bot_loop
+    global _bot_app, _bot_loop
     token = os.environ.get("BOT_TOKEN")
     if not token:
         logger.error("No BOT_TOKEN provided in environment variables.")
@@ -1294,6 +1490,7 @@ def main() -> None:
     auto_restore_db_if_empty(DB_PATH, SEED_DB_PATH, token)
 
     application = ApplicationBuilder().token(token).build()
+    _bot_app = application
 
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("status", status_command))
@@ -1304,6 +1501,7 @@ def main() -> None:
     application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CommandHandler("user", user_info_command))
     application.add_handler(CommandHandler("backup", backup_command))
+    application.add_handler(CallbackQueryHandler(admin_callback_handler, pattern=r"^adm:"))
     application.add_handler(MessageHandler(filters.LOCATION, handle_location))
 
     if application.job_queue:
@@ -1328,6 +1526,7 @@ def main() -> None:
     flask_thread.start()
 
     logger.info("Starting MotoTrackKhmer Bot...")
+    _bot_loop = asyncio.get_event_loop()
     application.run_polling(drop_pending_updates=True)
 
 
