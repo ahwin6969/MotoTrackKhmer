@@ -2,7 +2,6 @@ import html
 import json
 import os
 import sqlite3
-from datetime import datetime
 from pathlib import Path
 
 DEFAULT_DB_PATH = Path(os.environ.get("DB_PATH", "/var/data/tada_rider_map.db"))
@@ -153,11 +152,16 @@ def _render_map_html(
       color: #ffffff;
       border-color: #1e293b;
     }}
+    .pill-btn.line-off {{
+      background: #f1f5f9;
+      color: #64748b;
+      border-style: dashed;
+    }}
     .settings-panel {{
       position: fixed;
       top: 58px;
       right: 12px;
-      width: 344px;
+      width: 356px;
       max-width: calc(100vw - 24px);
       max-height: calc(100vh - 185px);
       overflow-y: auto;
@@ -189,9 +193,17 @@ def _render_map_html(
       font-size: 13px;
       font-weight: 700;
     }}
+    .field-label {{
+      display: block;
+      font-size: 12px;
+      font-weight: 700;
+      color: #334155;
+      margin-top: 8px;
+      margin-bottom: 4px;
+    }}
     select.seq-select {{
       width: 100%;
-      padding: 9px 10px;
+      padding: 8px 10px;
       border-radius: 8px;
       border: 1px solid #cbd5e1;
       background: #f8fafc;
@@ -232,19 +244,29 @@ def _render_map_html(
       line-height: 1.5;
       margin-bottom: 8px;
     }}
+    .dir-status {{
+      font-size: 12px;
+      font-weight: 700;
+      color: #1d4ed8;
+      margin-bottom: 8px;
+      display: none;
+    }}
+    .dir-status.show {{
+      display: block;
+    }}
     .dir-actions {{
       display: flex;
       align-items: center;
       gap: 6px;
     }}
     .btn-dir {{
-      flex: 1;
+      flex: 1.15;
       background: #2563eb;
       color: #ffffff;
       border: none;
       border-radius: 8px;
       padding: 8px 10px;
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 700;
       cursor: pointer;
     }}
@@ -255,7 +277,7 @@ def _render_map_html(
       border: none;
       border-radius: 8px;
       padding: 8px 10px;
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 700;
       cursor: pointer;
       text-decoration: none;
@@ -375,6 +397,7 @@ def _render_map_html(
 <body>
   <div class="top-controls">
     <button class="pill-btn" onclick="goToMyLocation()">➤ ទីតាំងខ្ញុំ</button>
+    <button id="lineToggleBtn" class="pill-btn" onclick="toggleLineVisibility()">〰️ បិទ/បើក Line</button>
     <button class="pill-btn" onclick="cycleTileLayer()">🎯 ផ្ទៃផែនទី</button>
     <button id="settingsToggleBtn" class="pill-btn active-dark" onclick="toggleSettingsPanel()">⚙️ កំណត់</button>
   </div>
@@ -385,14 +408,19 @@ def _render_map_html(
       <div class="rem-badge">Pin នៅសល់៖ <span id="remCount">0</span></div>
     </div>
 
+    <label class="field-label" for="dateFilterSelect">📅 តម្រងថ្ងៃ (UTC+7)</label>
+    <select id="dateFilterSelect" class="seq-select" onchange="onDateFilterChange()"></select>
+
+    <label class="field-label" for="pinSeqSelect">📍 ជ្រើសលំដាប់ Pin</label>
     <select id="pinSeqSelect" class="seq-select" onchange="onPinSeqChange()"></select>
 
     <div class="detail-box" id="pinDetailBox"></div>
 
     <div class="dir-card">
-      <div class="dir-hint">ជ្រើស Pin មួយ រួចចុច «Directions» ដើម្បីមើលផ្លូវពីទីតាំងអ្នក។</div>
+      <div class="dir-hint">ចុច «Directions» ដើម្បីគូសផ្លូវលើ Map ពីទីតាំងអ្នកទៅ Pin ឬចុច «Google Maps» ដើម្បីបើក Google Maps។</div>
+      <div id="dirStatusBox" class="dir-status"></div>
       <div class="dir-actions">
-        <button class="btn-dir" onclick="openDirections()">🧭 Directions</button>
+        <button class="btn-dir" onclick="drawMapDirections()">🧭 Directions</button>
         <a id="googleMapsLink" class="btn-gmap" href="#" target="_blank" rel="noopener">Google Maps</a>
         <button class="btn-x" onclick="clearSelection()" title="បិទការជ្រើស">×</button>
       </div>
@@ -406,7 +434,7 @@ def _render_map_html(
 
     <button class="btn-clear-db" onclick="clearAllPins()">🧹 លុប Pin ទាំងអស់របស់ User (ពី DB)</button>
 
-    <div class="db-footer">Pin ដែលនៅសល់ក្នុង DB៖ <span id="dbRemCount">0</span> Pin</div>
+    <div class="db-footer">Pin ក្នុង DB សរុប៖ <span id="dbRemCount">0</span> Pin</div>
   </div>
 
   <div class="legend-card">
@@ -432,14 +460,19 @@ def _render_map_html(
     const TARGET_USER_ID = {int(effective_target_uid)};
     const IS_DRAFT_PREVIEW = TARGET_USER_ID >= {DRAFT_TEMP_USER_BASE};
     const MAP_MODE = IS_DRAFT_PREVIEW ? "draft" : "live";
-    let points = {points_json};
-    let selectedIdx = Math.max(0, points.length - 1);
+    let allPoints = {points_json};
+    let selectedDateFilter = "ALL";
+    let selectedIdx = Math.max(0, allPoints.length - 1);
     let myLatLng = null;
+    let myMarker = null;
     let markerLayers = [];
     let routeLine = null;
+    let directionLine = null;
+    let showLines = true;
+    let showDirectionOnMap = false;
 
-    const initCenter = points.length > 0
-      ? [points[points.length - 1].lat, points[points.length - 1].lon]
+    const initCenter = allPoints.length > 0
+      ? [allPoints[allPoints.length - 1].lat, allPoints[allPoints.length - 1].lon]
       : [11.579165, 104.869469];
 
     const map = L.map("map", {{ zoomControl: true }}).setView(initCenter, 15);
@@ -477,11 +510,96 @@ def _render_map_html(
         .replace(/'/g, "&#39;");
     }}
 
+    function parseTimestamp(ts) {{
+      if (!ts) return null;
+      const raw = String(ts).trim();
+      const isoCandidate = raw.includes("T") ? raw : raw.replace(" ", "T");
+      const hasTimezone = /(?:Z|[+-]\d{{2}}:?\d{{2}})$/i.test(isoCandidate);
+      const d = new Date(hasTimezone ? isoCandidate : `${{isoCandidate}}+07:00`);
+      if (!Number.isNaN(d.getTime())) return d;
+      const fallback = new Date(raw.replace(" ", "T"));
+      return Number.isNaN(fallback.getTime()) ? null : fallback;
+    }}
+
+    function getDateKeyUtc7(ts) {{
+      const d = parseTimestamp(ts);
+      if (d) {{
+        const utc7Ms = d.getTime() + 7 * 60 * 60 * 1000;
+        const shifted = new Date(utc7Ms);
+        const y = shifted.getUTCFullYear();
+        const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+        const day = String(shifted.getUTCDate()).padStart(2, "0");
+        return `${{y}}-${{m}}-${{day}}`;
+      }}
+      const match = String(ts || "").match(/(\d{{4}}-\d{{2}}-\d{{2}})/);
+      return match ? match[1] : "";
+    }}
+
+    function getHourUtc7(ts) {{
+      const d = parseTimestamp(ts);
+      if (d) {{
+        const shifted = new Date(d.getTime() + 7 * 60 * 60 * 1000);
+        return shifted.getUTCHours();
+      }}
+      const match = String(ts || "").match(/\b(\d{{1,2}}):\d{{2}}/);
+      return match ? parseInt(match[1], 10) : 12;
+    }}
+
+    function getFilteredPoints() {{
+      if (selectedDateFilter === "ALL") return allPoints;
+      return allPoints.filter((pt) => getDateKeyUtc7(pt.timestamp) === selectedDateFilter);
+    }}
+
+    function rebuildDateFilterDropdown() {{
+      const sel = document.getElementById("dateFilterSelect");
+      const dateCounts = new Map();
+      allPoints.forEach((pt) => {{
+        const key = getDateKeyUtc7(pt.timestamp) || "មិនមានកាលបរិច្ឆេទ";
+        dateCounts.set(key, (dateCounts.get(key) || 0) + 1);
+      }});
+
+      const sortedDates = Array.from(dateCounts.keys()).sort().reverse();
+      if (selectedDateFilter !== "ALL" && !dateCounts.has(selectedDateFilter)) {{
+        selectedDateFilter = "ALL";
+      }}
+
+      sel.innerHTML = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "ALL";
+      allOpt.textContent = `ថ្ងៃទាំងអស់ (${{allPoints.length}} Pin)`;
+      sel.appendChild(allOpt);
+
+      sortedDates.forEach((dKey) => {{
+        const opt = document.createElement("option");
+        opt.value = dKey;
+        opt.textContent = `${{dKey}} (${{dateCounts.get(dKey)}} Pin)`;
+        sel.appendChild(opt);
+      }});
+
+      sel.value = selectedDateFilter;
+    }}
+
+    function onDateFilterChange() {{
+      selectedDateFilter = document.getElementById("dateFilterSelect").value;
+      const filtered = getFilteredPoints();
+      selectedIdx = filtered.length > 0 ? filtered.length - 1 : -1;
+      showDirectionOnMap = false;
+      renderMap(true);
+    }}
+
     function toggleSettingsPanel() {{
       const panel = document.getElementById("settingsPanel");
       const btn = document.getElementById("settingsToggleBtn");
       const open = panel.classList.toggle("open");
       btn.classList.toggle("active-dark", open);
+    }}
+
+    function toggleLineVisibility() {{
+      showLines = !showLines;
+      const btn = document.getElementById("lineToggleBtn");
+      btn.classList.toggle("line-off", !showLines);
+      renderMap(false);
+      showToast(showLines ? "បានបើកបង្ហាញ Line" : "បានបិទ Line");
     }}
 
     function cycleTileLayer() {{
@@ -495,6 +613,23 @@ def _render_map_html(
       showToast("បានប្ដូរផ្ទៃផែនទី");
     }}
 
+    function updateMyMarker() {{
+      if (!myLatLng) return;
+      if (myMarker) {{
+        myMarker.setLatLng(myLatLng);
+      }} else {{
+        myMarker = L.circleMarker(myLatLng, {{
+          radius: 8,
+          color: "#ffffff",
+          weight: 2.5,
+          fillColor: "#0284c7",
+          fillOpacity: 1
+        }})
+          .bindTooltip("ទីតាំងខ្ញុំ")
+          .addTo(map);
+      }}
+    }}
+
     function goToMyLocation() {{
       if (!navigator.geolocation) {{
         showToast("ឧបករណ៍មិនគាំទ្រ GPS ទេ");
@@ -503,24 +638,21 @@ def _render_map_html(
       navigator.geolocation.getCurrentPosition(
         (pos) => {{
           myLatLng = [pos.coords.latitude, pos.coords.longitude];
+          updateMyMarker();
           map.setView(myLatLng, 16);
           renderDetail();
+          if (showDirectionOnMap) {{
+            drawMapDirections();
+          }}
         }},
         () => showToast("មិនអាចទាញទីតាំងបច្ចុប្បន្នបានទេ")
       );
     }}
 
-    function parseTimestamp(ts) {{
-      if (!ts) return null;
-      const d = new Date(String(ts).trim().replace(" ", "T"));
-      return Number.isNaN(d.getTime()) ? null : d;
-    }}
-
     function getPinColor(ts, isFirst, isLast) {{
       if (isFirst) return "#16a34a";
       if (isLast) return "#ef4444";
-      const d = parseTimestamp(ts);
-      const h = d ? d.getHours() : 12;
+      const h = getHourUtc7(ts);
       if (h >= 6 && h < 12) return "#ffffff";
       if (h >= 12 && h < 16) return "#facc15";
       if (h >= 16 && h < 18) return "#cbd5e1";
@@ -534,8 +666,20 @@ def _render_map_html(
       if (riel) return Math.round(parseFloat(riel[1].replace(/[,\s]/g, "")));
       const kMatch = raw.match(/(\d+(?:\.\d+)?)\s*k\b/i);
       if (kMatch) return Math.round(parseFloat(kMatch[1]) * 1000);
-      const num = raw.match(/(\d[\d,]*)/);
-      return num ? parseInt(num[1].replace(/,/g, ""), 10) : null;
+      const num = raw.match(/^[+-]?\s*(\d[\d,\s]*(?:\.\d+)?)$/);
+      return num ? Math.round(parseFloat(num[1].replace(/[,\s]/g, ""))) : null;
+    }}
+
+    function formatAutoNote(note) {{
+      const raw = String(note || "").trim();
+      if (!raw) return "";
+      const fareVal = extractFare(raw);
+      if (fareVal === null) return raw;
+      const hasCurrency = /(?:៛|រៀល|k\b|\$)/i.test(raw);
+      if (!hasCurrency || /^[+-]?\s*\d[\d,\s]*(?:\.\d+)?$/.test(raw)) {{
+        return `${{fareVal.toLocaleString()}}៛`;
+      }}
+      return raw;
     }}
 
     function distanceMeters(lat1, lon1, lat2, lon2) {{
@@ -549,7 +693,14 @@ def _render_map_html(
       return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }}
 
-    function rebuildDropdown() {{
+    function formatDistance(meters) {{
+      if (meters >= 1000) {{
+        return `${{(meters / 1000).toFixed(2)}} km`;
+      }}
+      return `${{Math.round(meters)}} m`;
+    }}
+
+    function rebuildDropdown(points) {{
       const sel = document.getElementById("pinSeqSelect");
       sel.innerHTML = "";
       if (points.length === 0) {{
@@ -562,7 +713,7 @@ def _render_map_html(
       points.forEach((pt, idx) => {{
         const isLast = idx === points.length - 1;
         const fare = extractFare(pt.note);
-        const farePart = fare !== null ? ` | 💵 ${{fare}}៛` : "";
+        const farePart = fare !== null ? ` | 💵 ${{fare.toLocaleString()}}៛` : "";
         const lastPart = isLast ? " [ចុងក្រោយ]" : "";
         const opt = document.createElement("option");
         opt.value = String(idx);
@@ -576,14 +727,15 @@ def _render_map_html(
     }}
 
     function renderDetail() {{
+      const points = getFilteredPoints();
       document.getElementById("remCount").textContent = String(points.length);
-      document.getElementById("dbRemCount").textContent = String(points.length);
-      document.getElementById("btnDeletePin").disabled = points.length === 0;
+      document.getElementById("dbRemCount").textContent = String(allPoints.length);
+      document.getElementById("btnDeletePin").disabled = points.length === 0 || selectedIdx < 0;
 
       const box = document.getElementById("pinDetailBox");
       const gLink = document.getElementById("googleMapsLink");
 
-      if (points.length === 0 || !points[selectedIdx]) {{
+      if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) {{
         box.innerHTML = `<div>មិនមាន Pin ដែលត្រូវបង្ហាញទេ។</div>`;
         gLink.href = "#";
         return;
@@ -596,15 +748,14 @@ def _render_map_html(
         if (f !== null) cumFare += f;
       }}
 
-      const noteRaw = String(pt.note || "").trim();
-      const fareVal = extractFare(noteRaw);
-      const noteBadge = noteRaw
-        ? `<div class="note-pill">💵 Note: ${{escapeHtml(noteRaw)}}${{fareVal !== null ? ` (${{fareVal.toLocaleString()}}៛)` : ""}}</div>`
+      const displayNote = formatAutoNote(pt.note);
+      const noteBadge = displayNote
+        ? `<div class="note-pill">💵 Note: ${{escapeHtml(displayNote)}}</div>`
         : `<div>Note៖ មិនទាន់កំណត់</div>`;
 
       const distFromMe = myLatLng
-        ? `${{Math.round(distanceMeters(myLatLng[0], myLatLng[1], pt.lat, pt.lon))}} m`
-        : "0 m";
+        ? formatDistance(distanceMeters(myLatLng[0], myLatLng[1], pt.lat, pt.lon))
+        : "មិនទាន់កំណត់ទីតាំងខ្ញុំ";
 
       box.innerHTML =
         `<div>លំដាប់ Pin៖ #${{selectedIdx + 1}} / ${{points.length}} (នៅសល់៖ ${{points.length}} Pin)</div>` +
@@ -614,18 +765,76 @@ def _render_map_html(
         `<div>កូអរដោនេ៖ ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}</div>` +
         `<div>ចម្ងាយពីអ្នក៖ ${{distFromMe}}</div>`;
 
-      gLink.href = `https://www.google.com/maps/dir/?api=1&destination=${{pt.lat}},${{pt.lon}}`;
+      gLink.href = getGoogleMapsUrl(pt);
     }}
 
-    function renderMap() {{
+    function getGoogleMapsUrl(pt) {{
+      if (myLatLng) {{
+        return `https://www.google.com/maps/dir/?api=1&origin=${{myLatLng[0]}},${{myLatLng[1]}}&destination=${{pt.lat}},${{pt.lon}}&travelmode=driving`;
+      }}
+      return `https://www.google.com/maps/dir/?api=1&destination=${{pt.lat}},${{pt.lon}}&travelmode=driving`;
+    }}
+
+    function drawMapDirections() {{
+      const points = getFilteredPoints();
+      const statusBox = document.getElementById("dirStatusBox");
+      if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) {{
+        showToast("សូមជ្រើសរើស Pin មួយជាមុនសិន");
+        return;
+      }}
+      const pt = points[selectedIdx];
+      showDirectionOnMap = true;
+
+      if (directionLine) {{
+        map.removeLayer(directionLine);
+        directionLine = null;
+      }}
+
+      if (!myLatLng) {{
+        statusBox.textContent = `គោលដៅ Pin #${{selectedIdx + 1}} (${{pt.lat.toFixed(5)}}, ${{pt.lon.toFixed(5)}}) — ចុច «ទីតាំងខ្ញុំ» ដើម្បីគូសពីទីតាំងអ្នក`;
+        statusBox.classList.add("show");
+        map.setView([pt.lat, pt.lon], Math.max(map.getZoom(), 16));
+        showToast("បានផ្តោតលើ Pin ។ ចុច «ទីតាំងខ្ញុំ» ដើម្បីគូសផ្លូវពីទីតាំងអ្នក");
+        return;
+      }}
+
+      updateMyMarker();
+      if (showLines) {{
+        directionLine = L.polyline([myLatLng, [pt.lat, pt.lon]], {{
+          color: "#059669",
+          weight: 4,
+          opacity: 0.9,
+          dashArray: "8, 6"
+        }})
+          .bindTooltip("ផ្លូវពីទីតាំងអ្នកទៅ Pin")
+          .addTo(map);
+      }}
+
+      const distText = formatDistance(distanceMeters(myLatLng[0], myLatLng[1], pt.lat, pt.lon));
+      statusBox.textContent = `🧭 ចម្ងាយទៅ Pin #${{selectedIdx + 1}}៖ ${{distText}}`;
+      statusBox.classList.add("show");
+
+      const bounds = L.latLngBounds([myLatLng, [pt.lat, pt.lon]]);
+      map.fitBounds(bounds, {{ padding: [50, 50], maxZoom: 17 }});
+      showToast(`បានបង្ហាញ Directions (${{distText}}) លើផែនទី`);
+    }}
+
+    function renderMap(shouldFitPoints = false) {{
+      const points = getFilteredPoints();
+
       markerLayers.forEach((m) => map.removeLayer(m));
       markerLayers = [];
       if (routeLine) {{
         map.removeLayer(routeLine);
         routeLine = null;
       }}
+      if (directionLine) {{
+        map.removeLayer(directionLine);
+        directionLine = null;
+      }}
 
-      rebuildDropdown();
+      rebuildDateFilterDropdown();
+      rebuildDropdown(points);
       renderDetail();
 
       const latLngs = [];
@@ -647,45 +856,54 @@ def _render_map_html(
 
         m.on("click", () => {{
           selectedIdx = idx;
-          renderMap();
+          renderMap(false);
+          if (showDirectionOnMap) {{
+            drawMapDirections();
+          }}
         }});
         markerLayers.push(m);
       }});
 
-      if (latLngs.length > 1) {{
+      if (showLines && latLngs.length > 1) {{
         routeLine = L.polyline(latLngs, {{
           color: "#2563eb",
           weight: 3,
           opacity: 0.8
         }}).addTo(map);
       }}
+
+      if (showDirectionOnMap && points[selectedIdx]) {{
+        drawMapDirections();
+      }} else if (shouldFitPoints && latLngs.length > 0) {{
+        if (latLngs.length === 1) {{
+          map.setView(latLngs[0], 16);
+        }} else {{
+          map.fitBounds(L.latLngBounds(latLngs), {{ padding: [45, 45], maxZoom: 17 }});
+        }}
+      }}
     }}
 
     function onPinSeqChange() {{
+      const points = getFilteredPoints();
       const val = parseInt(document.getElementById("pinSeqSelect").value, 10);
       if (!Number.isNaN(val) && val >= 0 && val < points.length) {{
         selectedIdx = val;
         map.setView([points[val].lat, points[val].lon], Math.max(map.getZoom(), 15));
-        renderMap();
+        renderMap(false);
+        if (showDirectionOnMap) {{
+          drawMapDirections();
+        }}
       }}
     }}
 
     function clearSelection() {{
       selectedIdx = -1;
+      showDirectionOnMap = false;
+      const statusBox = document.getElementById("dirStatusBox");
+      statusBox.textContent = "";
+      statusBox.classList.remove("show");
       renderDetail();
-      renderMap();
-    }}
-
-    function openDirections() {{
-      if (points.length === 0 || !points[selectedIdx]) {{
-        showToast("សូមជ្រើសរើស Pin មួយជាមុនសិន");
-        return;
-      }}
-      const pt = points[selectedIdx];
-      const url = myLatLng
-        ? `https://www.google.com/maps/dir/?api=1&origin=${{myLatLng[0]}},${{myLatLng[1]}}&destination=${{pt.lat}},${{pt.lon}}`
-        : `https://www.google.com/maps/dir/?api=1&destination=${{pt.lat}},${{pt.lon}}`;
-      window.open(url, "_blank", "noopener");
+      renderMap(false);
     }}
 
     function reloadPins() {{
@@ -693,18 +911,20 @@ def _render_map_html(
     }}
 
     function exportJson() {{
+      const points = getFilteredPoints();
       const blob = new Blob([JSON.stringify(points, null, 2)], {{ type: "application/json" }});
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `pins_user_${{TARGET_USER_ID || "all"}}.json`;
+      a.download = `pins_user_${{TARGET_USER_ID || "all"}}_${{selectedDateFilter}}.json`;
       a.click();
       URL.revokeObjectURL(url);
       showToast("បានទាញយក JSON");
     }}
 
     async function deleteSelectedPin() {{
-      if (points.length === 0 || !points[selectedIdx]) return;
+      const points = getFilteredPoints();
+      if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) return;
       const pt = points[selectedIdx];
       const resp = await fetch("/api/delete-pin", {{
         method: "POST",
@@ -720,9 +940,9 @@ def _render_map_html(
       }});
       const data = await resp.json();
       if (resp.ok && data.ok) {{
-        points.splice(selectedIdx, 1);
-        selectedIdx = Math.max(0, points.length - 1);
-        renderMap();
+        allPoints = allPoints.filter((item) => item !== pt);
+        selectedIdx = Math.max(0, selectedIdx - 1);
+        renderMap(false);
         showToast(data.message || "បានលុប Pin");
       }} else {{
         showToast(data.message || "មិនអាចលុប Pin បានទេ");
@@ -730,7 +950,7 @@ def _render_map_html(
     }}
 
     async function clearAllPins() {{
-      if (points.length === 0) return;
+      if (allPoints.length === 0) return;
       if (!window.confirm("តើអ្នកចង់លុប Pin ទាំងអស់របស់ User (ពី DB) មែនទេ?")) return;
       const resp = await fetch("/api/clear-pins", {{
         method: "POST",
@@ -742,14 +962,16 @@ def _render_map_html(
       }});
       const data = await resp.json();
       if (resp.ok && data.ok) {{
-        points = [];
+        allPoints = [];
         selectedIdx = 0;
-        renderMap();
+        selectedDateFilter = "ALL";
+        showDirectionOnMap = false;
+        renderMap(false);
         showToast(data.message || "បានលុប Pin ទាំងអស់");
       }}
     }}
 
-    renderMap();
+    renderMap(false);
   </script>
 </body>
 </html>
