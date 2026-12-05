@@ -182,7 +182,7 @@ def _safe_json_for_script(data: Any) -> str:
 
 
 def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str:
-    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ដោយចុច Delete Pin ហើយលុបពី DB ពិតប្រាកដ។"""
+    """បង្កើតខ្លឹមសារ HTML ផែនទី Leaflet ជាមួយលេខរៀងតាមលំដាប់ និងលុប Pin ក្នុង DB។"""
     title_target = f"User {user_id}" if user_id is not None else "All Riders"
     safe_title = html.escape(f"MotoTrackKhmer Map - {title_target}")
     points_json = _safe_json_for_script(points)
@@ -648,11 +648,12 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       }}
     }}
 
-    async function drawDirectionsToPin(targetPoint) {{
+    async function drawDirectionsToPin(targetPoint, seqNum = null) {{
       activeDirectionTarget = targetPoint;
       directionLayer.clearLayers();
       const summaryEl = document.getElementById("dirSummary");
       const gmapsLink = document.getElementById("gmapsLink");
+      const targetLabel = seqNum ? `លំដាប់ #${{seqNum}}` : `ID #${{targetPoint.id ?? ""}}`;
 
       if (gmapsLink) {{
         if (userPos) {{
@@ -693,7 +694,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         const distKm = (route.distance || 0) / 1000;
         const durSec = route.duration || ((distKm / 30) * 3600);
         if (summaryEl) {{
-          summaryEl.textContent = `ទៅ Pin #${{targetPoint.id ?? ""}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(durSec)}}`;
+          summaryEl.textContent = `ទៅ Pin ${{targetLabel}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(durSec)}}`;
         }}
 
         const bounds = L.latLngBounds([[userPos.lat, userPos.lon], [targetPoint.lat, targetPoint.lon], ...latLngs]);
@@ -713,7 +714,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         const distKm = haversineKm(userPos.lat, userPos.lon, targetPoint.lat, targetPoint.lon);
         const estSec = (distKm / 28) * 3600;
         if (summaryEl) {{
-          summaryEl.textContent = `បន្ទាត់ផ្ទាល់ទៅ Pin #${{targetPoint.id ?? ""}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(estSec)}}`;
+          summaryEl.textContent = `បន្ទាត់ផ្ទាល់ទៅ Pin ${{targetLabel}}: ${{formatDistance(distKm)}} · ~${{formatDurationSec(estSec)}}`;
         }}
       }}
     }}
@@ -775,12 +776,17 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       }}
     }}
 
-    function getVisibleItems() {{
+    function getOrderedRemainingItems() {{
       const selectedDate = document.getElementById("dateFilter")?.value || "ALL";
-      return activeItems.filter(item => {{
+      const filtered = activeItems.filter(item => {{
         if (selectedDate !== "ALL" && item.point.date !== selectedDate) return false;
         return true;
       }});
+      return filtered.map((item, idx) => ({{
+        ...item,
+        seqNum: idx + 1,
+        totalSeq: filtered.length
+      }}));
     }}
 
     function refreshDateOptions() {{
@@ -819,7 +825,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
       if (!pinSelect || !pinMeta || !deleteBtn || !countBadge) return;
 
-      countBadge.textContent = `Pin ដែលនៅសល់៖ ${{activeItems.length}} Pin`;
+      countBadge.textContent = `Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin`;
 
       if (visibleItems.length === 0) {{
         pinSelect.innerHTML = `<option value="">-- គ្មាន Pin នៅសល់ --</option>`;
@@ -840,9 +846,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         .slice()
         .reverse()
         .map(item => {{
-          const idLabel = item.point.id ?? `#${{item.index + 1}}`;
           const tsLabel = item.point.timestamp || "គ្មានម៉ោង";
-          return `<option value="${{escapeHtml(item.key)}}">Pin ID: ${{escapeHtml(idLabel)}} | ${{escapeHtml(tsLabel)}}</option>`;
+          const dbIdLabel = item.point.id ?? "N/A";
+          return `<option value="${{escapeHtml(item.key)}}">លំដាប់ #${{item.seqNum}}/${{item.totalSeq}} (ID: ${{escapeHtml(dbIdLabel)}}) | ${{escapeHtml(tsLabel)}}</option>`;
         }})
         .join("");
 
@@ -858,8 +864,8 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         : "";
 
       pinMeta.innerHTML = `
-        <strong>Pin ដែលនៅសល់៖</strong> ${{activeItems.length}} Pin<br/>
-        <strong>ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}} | <strong>User:</strong> ${{escapeHtml(pt.user_id ?? "N/A")}}<br/>
+        <strong>លំដាប់ Pin៖</strong> #${{currentItem.seqNum}} / ${{currentItem.totalSeq}} (Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin)<br/>
+        <strong>DB ID:</strong> ${{escapeHtml(pt.id ?? "N/A")}} | <strong>User:</strong> ${{escapeHtml(pt.user_id ?? "N/A")}}<br/>
         <strong>ម៉ោង:</strong> ${{escapeHtml(pt.timestamp || "N/A")}}<br/>
         <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}${{distText}}
       `;
@@ -878,7 +884,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     function renderMarkers() {{
       routeLayer.clearLayers();
       markersLayer.clearLayers();
-      const visibleItems = getVisibleItems();
+      const visibleItems = getOrderedRemainingItems();
 
       if (showRouteLine && visibleItems.length >= 2) {{
         const latLngs = visibleItems.map(item => [item.point.lat, item.point.lon]);
@@ -906,11 +912,11 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         marker.bindPopup(
           `<div>
             <strong>${{escapeHtml(p.emoji)}} ${{escapeHtml(p.label)}}</strong><br/>
-            Pin ដែលនៅសល់៖ ${{activeItems.length}} Pin<br/>
-            ID Pin៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>
+            <strong>លំដាប់ Pin៖ #${{item.seqNum}} / ${{item.totalSeq}}</strong><br/>
+            Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin<br/>
+            DB ID៖ ${{escapeHtml(p.id ?? "N/A")}}<br/>
             ម៉ោង៖ ${{escapeHtml(p.timestamp || "N/A")}}<br/>
-            ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}}<br/>
-            ចំណុចទី៖ #${{idx + 1}}/${{visibleItems.length}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
+            ទីតាំង៖ ${{p.lat.toFixed(6)}}, ${{p.lon.toFixed(6)}} ${{isLatest ? "(ចុងក្រោយ)" : ""}}
           </div>`
         );
 
@@ -978,7 +984,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         }}
       }} finally {{
         isDeletingPin = false;
-        updateSettingsDrawer(getVisibleItems());
+        updateSettingsDrawer(getOrderedRemainingItems());
       }}
     }}
 
@@ -1007,7 +1013,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
             <span>បង្ហាញបន្ទាត់ផ្លូវ (Route Line)</span>
           </label>
           <div class="drawer-row">
-            <label for="pinSelect">ជ្រើស Pin ដែលនៅសល់</label>
+            <label for="pinSelect">ជ្រើស Pin តាមលំដាប់</label>
             <select id="pinSelect"></select>
           </div>
           <div class="pin-meta" id="pinMeta">កំពុងផ្ទុកទិន្នន័យ Pin...</div>
@@ -1041,7 +1047,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
             }};
             syncUserLocationMarker(pos.coords.accuracy);
             map.setView([userPos.lat, userPos.lon], 16);
-            updateSettingsDrawer(getVisibleItems());
+            updateSettingsDrawer(getOrderedRemainingItems());
             if (activeDirectionTarget) {{
               drawDirectionsToPin(activeDirectionTarget);
             }}
@@ -1054,7 +1060,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       wrapper.querySelector("#fitBoundsBtn").addEventListener("click", () => {{
         followUserLocation = false;
         wrapper.querySelector("#myLocBtn")?.classList.remove("active");
-        const visibleItems = getVisibleItems();
+        const visibleItems = getOrderedRemainingItems();
         if (visibleItems.length === 0) return;
         const bounds = L.latLngBounds(visibleItems.map(item => [item.point.lat, item.point.lon]));
         map.fitBounds(bounds.pad(0.12), {{ maxZoom: 17 }});
@@ -1072,7 +1078,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
       wrapper.querySelector("#dateFilter").addEventListener("change", () => {{
         renderMarkers();
-        const visibleItems = getVisibleItems();
+        const visibleItems = getOrderedRemainingItems();
         if (visibleItems.length > 0) {{
           const last = visibleItems[visibleItems.length - 1].point;
           map.setView([last.lat, last.lon], 15);
@@ -1082,21 +1088,21 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       wrapper.querySelector("#pinSelect").addEventListener("change", (e) => {{
         selectedPinKey = e.target.value;
         renderMarkers();
-        const visibleItems = getVisibleItems();
+        const visibleItems = getOrderedRemainingItems();
         const chosen = visibleItems.find(item => item.key === selectedPinKey);
         if (chosen) {{
           map.setView([chosen.point.lat, chosen.point.lon], 16);
           if (activeDirectionTarget) {{
-            drawDirectionsToPin(chosen.point);
+            drawDirectionsToPin(chosen.point, chosen.seqNum);
           }}
         }}
       }});
 
       wrapper.querySelector("#startDirBtn").addEventListener("click", () => {{
-        const visibleItems = getVisibleItems();
+        const visibleItems = getOrderedRemainingItems();
         const chosen = visibleItems.find(item => item.key === selectedPinKey) || visibleItems[visibleItems.length - 1];
         if (chosen) {{
-          drawDirectionsToPin(chosen.point);
+          drawDirectionsToPin(chosen.point, chosen.seqNum);
         }}
       }});
 
