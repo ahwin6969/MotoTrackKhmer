@@ -91,8 +91,14 @@ def _render_map_html(
     real_user_id: int | None = None,
 ) -> str:
     points_json = json.dumps(points, ensure_ascii=False)
+    effective_target_uid = (
+        user_id
+        if user_id is not None
+        else (points[0]["user_id"] if points and points[0].get("user_id") is not None else 0)
+    )
+
     if is_draft_preview and real_user_id is not None:
-        title_text = html.escape(f"MotoTrackKhmer — Draft Preview (User {real_user_id})")
+        title_text = html.escape(f"MotoTrackKhmer — Draft Preview ({real_user_id})")
     elif user_id is not None:
         title_text = html.escape(f"MotoTrackKhmer — User {user_id}")
     else:
@@ -102,7 +108,7 @@ def _render_map_html(
 <html lang="km">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{title_text}</title>
   <link
     rel="stylesheet"
@@ -110,263 +116,204 @@ def _render_map_html(
     crossorigin=""
   />
   <style>
-    * {{
-      box-sizing: border-box;
-    }}
+    * {{ box-sizing: border-box; }}
     html, body, #map {{
       height: 100%;
       width: 100%;
       margin: 0;
       padding: 0;
-      font-family: "Noto Sans Khmer", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: "Noto Sans Khmer", system-ui, -apple-system, sans-serif;
     }}
-
-    /* Top Action Buttons */
     .top-controls {{
       position: fixed;
       top: 12px;
       right: 12px;
-      z-index: 1001;
+      z-index: 1000;
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 8px;
       flex-wrap: wrap;
-      justify-content: flex-end;
     }}
-    .ctrl-btn {{
-      border: 1px solid rgba(15, 23, 42, 0.14);
-      border-radius: 8px;
-      padding: 7px 11px;
-      font-size: 12px;
-      font-weight: 700;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18);
-      transition: transform 0.1s ease, background 0.15s ease;
-      font-family: inherit;
-    }}
-    .ctrl-btn:active {{
-      transform: scale(0.97);
-    }}
-    .btn-light {{
+    .pill-btn {{
       background: #ffffff;
       color: #0f172a;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 3px 10px rgba(15, 23, 42, 0.16);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }}
-    .btn-dark {{
+    .pill-btn.active-dark {{
       background: #0f172a;
       color: #ffffff;
       border-color: #0f172a;
     }}
-
-    /* Settings / Pin Drawer Card */
     .settings-panel {{
       position: fixed;
-      top: 54px;
+      top: 58px;
       right: 12px;
-      left: 12px;
-      max-width: 440px;
-      margin-left: auto;
-      z-index: 1000;
-      background: #ffffff;
-      border-radius: 14px;
-      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.28);
-      padding: 14px;
-      display: none;
-      flex-direction: column;
-      gap: 11px;
-      max-height: calc(100vh - 185px);
+      width: 340px;
+      max-width: calc(100vw - 24px);
+      max-height: calc(100vh - 190px);
       overflow-y: auto;
+      z-index: 1001;
+      background: #ffffff;
+      color: #0f172a;
+      border-radius: 16px;
+      padding: 14px;
+      box-shadow: 0 12px 30px rgba(15, 23, 42, 0.25);
       border: 1px solid #e2e8f0;
+      display: none;
     }}
     .settings-panel.open {{
-      display: flex;
+      display: block;
     }}
     .panel-header {{
       display: flex;
-      align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      align-items: center;
+      margin-bottom: 10px;
     }}
     .panel-title {{
-      font-size: 14px;
+      font-size: 15px;
       font-weight: 700;
-      color: #0f172a;
       display: flex;
       align-items: center;
       gap: 6px;
     }}
-    .remain-pill {{
-      font-size: 12px;
+    .rem-badge {{
+      color: #1d4ed8;
+      font-size: 13px;
       font-weight: 700;
-      color: #2563eb;
-      background: #eff6ff;
-      padding: 3px 9px;
-      border-radius: 999px;
-      white-space: nowrap;
     }}
-
-    /* Summary Box */
     .summary-box {{
-      background: #f0fdf4;
-      border: 1px solid #bbf7d0;
-      border-radius: 10px;
+      background: #ecfdf5;
+      border: 1px solid #a7f3d0;
+      border-radius: 12px;
       padding: 10px 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-      font-size: 12px;
-      color: #1e293b;
-    }}
-    .summary-row {{
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-      line-height: 1.4;
-    }}
-    .summary-fare {{
-      color: #15803d;
-      font-weight: 700;
-    }}
-
-    .field-group {{
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
+      margin-bottom: 12px;
+      font-size: 12.5px;
+      line-height: 1.65;
+      color: #064e3b;
+      font-weight: 600;
     }}
     .field-label {{
-      font-size: 12px;
+      display: block;
+      font-size: 12.5px;
       font-weight: 700;
       color: #334155;
+      margin: 10px 0 5px;
     }}
-    .select-input {{
+    select.ctrl-select {{
       width: 100%;
-      padding: 8px 10px;
-      border-radius: 8px;
+      padding: 9px 10px;
+      border-radius: 10px;
       border: 1px solid #cbd5e1;
-      background: #ffffff;
+      background: #f8fafc;
+      font-size: 12.5px;
       color: #0f172a;
-      font-size: 12px;
-      font-family: inherit;
+      font-weight: 600;
     }}
     .check-row {{
       display: flex;
       align-items: center;
       gap: 8px;
-      font-size: 12px;
+      margin-top: 10px;
+      font-size: 13px;
       font-weight: 600;
       color: #0f172a;
       cursor: pointer;
     }}
-    .check-row input[type="checkbox"] {{
-      width: 15px;
-      height: 15px;
+    .check-row input {{
+      width: 16px;
+      height: 16px;
       accent-color: #2563eb;
-      cursor: pointer;
     }}
-
-    /* Detail Card inside Panel */
     .detail-card {{
+      margin-top: 12px;
       background: #f8fafc;
       border: 1px solid #e2e8f0;
-      border-radius: 10px;
+      border-radius: 12px;
       padding: 10px 12px;
-      font-size: 12px;
+      font-size: 12.5px;
+      line-height: 1.7;
       color: #1e293b;
-      line-height: 1.65;
     }}
-    .detail-muted {{
-      color: #64748b;
-    }}
-    .detail-actions {{
+    .btn-row {{
       display: flex;
       gap: 8px;
-      margin-top: 8px;
-      flex-wrap: wrap;
+      margin-top: 10px;
     }}
-    .mini-btn {{
+    .btn-mini {{
+      flex: 1;
       border: none;
-      border-radius: 6px;
-      padding: 5px 9px;
-      font-size: 11px;
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 12px;
       font-weight: 700;
       cursor: pointer;
-      font-family: inherit;
     }}
-    .mini-btn-del {{
+    .btn-del-pin {{
       background: #fee2e2;
       color: #b91c1c;
     }}
-    .mini-btn-clear {{
-      background: #f1f5f9;
-      color: #334155;
+    .btn-clear-all {{
+      background: #e2e8f0;
+      color: #0f172a;
     }}
-
-    /* Time Legend Card (Bottom Right) */
     .legend-card {{
       position: fixed;
-      bottom: 26px;
+      bottom: 14px;
       right: 12px;
-      z-index: 999;
+      z-index: 1000;
       background: rgba(255, 255, 255, 0.96);
-      border-radius: 12px;
+      color: #0f172a;
+      border-radius: 14px;
       padding: 10px 12px;
-      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.22);
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
       border: 1px solid #e2e8f0;
-      font-size: 11px;
-      color: #1e293b;
-      min-width: 185px;
+      font-size: 12px;
+      line-height: 1.55;
+      min-width: 205px;
     }}
     .legend-title {{
       font-weight: 700;
-      font-size: 12px;
-      color: #0f172a;
+      font-size: 12.5px;
       margin-bottom: 6px;
     }}
     .legend-item {{
       display: flex;
       align-items: center;
-      gap: 7px;
-      margin: 4px 0;
-      line-height: 1.3;
+      gap: 8px;
+      margin: 3px 0;
     }}
     .dot {{
-      width: 11px;
-      height: 11px;
+      width: 12px;
+      height: 12px;
       border-radius: 50%;
       display: inline-block;
+      border: 1.5px solid #334155;
       flex-shrink: 0;
-      border: 1.5px solid rgba(15, 23, 42, 0.25);
     }}
-    .dot-start {{
-      background: #16a34a;
-      border-color: #14532d;
-    }}
-    .dot-end {{
-      background: #dc2626;
-      border-color: #7f1d1d;
-    }}
-    .legend-sep {{
-      margin: 0 2px;
-      color: #64748b;
-      font-weight: 700;
-    }}
-
     .toast-msg {{
       position: fixed;
-      bottom: 26px;
+      bottom: 14px;
       left: 12px;
       z-index: 1200;
       background: #0f172a;
       color: #ffffff;
-      padding: 8px 12px;
-      border-radius: 8px;
+      padding: 9px 13px;
+      border-radius: 10px;
       font-size: 12px;
+      font-weight: 600;
       display: none;
-      max-width: 260px;
-      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+      max-width: 300px;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
     }}
     .toast-msg.show {{
       display: block;
@@ -375,69 +322,58 @@ def _render_map_html(
 </head>
 <body>
   <div class="top-controls">
-    <button class="ctrl-btn btn-light" onclick="locateMe()">➤ ទីតាំងខ្ញុំ</button>
-    <button class="ctrl-btn btn-light" onclick="toggleBasemap()">🎯 ផ្លាស់ផែនទី</button>
-    <button id="btnSettings" class="ctrl-btn btn-dark" onclick="toggleSettingsPanel()">⚙️ កំណត់</button>
+    <button class="pill-btn" onclick="goToMyLocation()">➤ ទីតាំងខ្ញុំ</button>
+    <button class="pill-btn" onclick="cycleTileLayer()">🎯 ផ្ទៃផែនទី</button>
+    <button id="settingsToggleBtn" class="pill-btn active-dark" onclick="toggleSettingsPanel()">⚙️ កំណត់</button>
   </div>
 
   <div id="settingsPanel" class="settings-panel open">
     <div class="panel-header">
       <div class="panel-title">⚙️ កំណត់ Pin</div>
-      <div id="remainBadge" class="remain-pill">Pin នៅសល់៖ 0</div>
+      <div class="rem-badge">Pin នៅសល់៖ <span id="panelRemCount">0</span></div>
     </div>
 
-    <div class="summary-box">
-      <div class="summary-row">
-        <span id="statDistance">📏 ចម្ងាយ៖ 0 m</span>
-        <span id="statDuration">⏱️ រយៈពេល៖ 0 នាទី</span>
-      </div>
-      <div class="summary-row">
-        <span id="statStops">🛑 ឈប់ (≥15នាទី)៖ 0 កន្លែង</span>
-      </div>
-      <div class="summary-row">
-        <span id="statFare" class="summary-fare">💰 តម្លៃភ្ញៀវសរុប៖ 0៛ (0/0 Pin មាន Note)</span>
-      </div>
+    <div class="summary-box" id="summaryBox">
+      <div>📏 ចម្ងាយ៖ <span id="sumDist">0 m</span> · ⏱️ រយៈពេល៖ <span id="sumDur">0 ម៉ 0 នាទី</span></div>
+      <div>🛑 ឈប់ (≥15នាទី)៖ <span id="sumStops">0 កន្លែង</span></div>
+      <div>💰 តម្លៃភ្ញៀវសរុប៖ <span id="sumFare">0៛</span> (<span id="sumNoted">0/0 Pin មាន Note</span>)</div>
     </div>
 
-    <div class="field-group">
-      <label for="dateFilter" class="field-label">ត្រងតាមថ្ងៃ</label>
-      <select id="dateFilter" class="select-input" onchange="onDateFilterChange()">
-        <option value="__ALL__">ថ្ងៃទាំងអស់ (Pin នៅសល់ 0)</option>
-      </select>
-    </div>
+    <label class="field-label" for="dateFilterSelect">ត្រងតាមថ្ងៃ</label>
+    <select id="dateFilterSelect" class="ctrl-select" onchange="onDateFilterChange()">
+      <option value="__ALL__">ថ្ងៃទាំងអស់ (Pin នៅសល់ 0)</option>
+    </select>
 
     <label class="check-row">
-      <input id="chkRoute" type="checkbox" checked onchange="renderFilteredMap()" />
+      <input type="checkbox" id="routeLineCheck" checked onchange="renderFilteredMap()" />
       <span>បង្ហាញបន្ទាត់ផ្លូវ (Route Line)</span>
     </label>
 
     <label class="check-row">
-      <input id="chkDbId" type="checkbox" onchange="onShowDbIdChange()" />
+      <input type="checkbox" id="showDbIdCheck" onchange="renderFilteredMap()" />
       <span>បង្ហាញ DB ID (សម្រាប់ Admin/Debug)</span>
     </label>
 
-    <div class="field-group">
-      <label for="pinOrderSelect" class="field-label">ជ្រើស Pin តាមលំដាប់</label>
-      <select id="pinOrderSelect" class="select-input" onchange="onSelectOrderChange()">
-        <option value="">-- គ្មាន Pin --</option>
-      </select>
-    </div>
+    <label class="field-label" for="pinSeqSelect">ជ្រើស Pin តាមលំដាប់</label>
+    <select id="pinSeqSelect" class="ctrl-select" onchange="onPinSeqChange()"></select>
 
-    <div id="pinDetailCard" class="detail-card">
-      <div class="detail-muted">មិនទាន់មាន Pin ដើម្បីបង្ហាញ</div>
+    <div class="detail-card" id="pinDetailCard"></div>
+
+    <div class="btn-row">
+      <button class="btn-mini btn-del-pin" onclick="deleteSelectedPin()">🗑️ លុប Pin នេះ</button>
+      <button class="btn-mini btn-clear-all" onclick="clearAllPins()">លុបទាំងអស់</button>
     </div>
   </div>
 
-  <div id="legendCard" class="legend-card">
+  <div class="legend-card">
     <div class="legend-title">ពន្យល់ពណ៌តាមពេលវេលា (UTC+7)</div>
-    <div class="legend-item"><span class="dot" style="background:#ffffff;"></span><span>6:00 AM – 11:59 AM</span></div>
-    <div class="legend-item"><span class="dot" style="background:#facc15;"></span><span>12:00 PM – 3:59 PM</span></div>
-    <div class="legend-item"><span class="dot" style="background:#94a3b8;"></span><span>4:00 PM – 5:59 PM</span></div>
-    <div class="legend-item"><span class="dot" style="background:#1e293b;"></span><span>6:00 PM – 5:59 AM</span></div>
+    <div class="legend-item"><span class="dot" style="background:#ffffff;"></span> 6:00 AM – 11:59 AM</div>
+    <div class="legend-item"><span class="dot" style="background:#facc15;"></span> 12:00 PM – 3:59 PM</div>
+    <div class="legend-item"><span class="dot" style="background:#cbd5e1;"></span> 4:00 PM – 5:59 PM</div>
+    <div class="legend-item"><span class="dot" style="background:#111827;"></span> 6:00 PM – 5:59 AM</div>
     <div class="legend-item">
-      <span class="dot dot-start"></span><span>ចំណុចចាប់ផ្តើម</span>
-      <span class="legend-sep">·</span>
-      <span class="dot dot-end"></span><span>ចុងក្រោយ</span>
+      <span class="dot" style="background:#16a34a;border-color:#16a34a;"></span> ចំណុចចាប់ផ្តើម ·
+      <span class="dot" style="background:#ef4444;border-color:#ef4444;"></span> ចុងក្រោយ
     </div>
   </div>
 
@@ -454,38 +390,38 @@ def _render_map_html(
     const MAP_MODE = IS_DRAFT_PREVIEW ? "draft" : "live";
     let allPoints = {points_json};
     let filteredPoints = [];
-    let selectedFilteredIdx = null;
-    let mapObjects = [];
-    let userLocationMarker = null;
+    let selectedIdx = 0;
+    let mapLayers = [];
+    let routePolyline = null;
 
-    const initialLatLng = allPoints.length > 0
+    const startLatLng = allPoints.length > 0
       ? [allPoints[allPoints.length - 1].lat, allPoints[allPoints.length - 1].lon]
       : [11.579090, 104.869431];
 
-    const map = L.map("map", {{ zoomControl: true }}).setView(initialLatLng, allPoints.length > 0 ? 15 : 13);
+    const map = L.map("map", {{ zoomControl: true }}).setView(startLatLng, 14);
 
-    const streetLayer = L.tileLayer("https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png", {{
-      maxZoom: 19,
-      attribution: "&copy; OpenStreetMap contributors"
-    }});
-
-    const satelliteLayer = L.tileLayer(
-      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}",
+    const tileConfigs = [
       {{
-        maxZoom: 19,
-        attribution: "Leaflet | Tiles &copy; Esri"
+        url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
+        attr: "Tiles &copy; Esri"
+      }},
+      {{
+        url: "https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png",
+        attr: "&copy; OpenStreetMap contributors"
       }}
-    );
-
-    let isSatellite = false;
-    streetLayer.addTo(map);
+    ];
+    let currentTileIdx = 0;
+    let activeTileLayer = L.tileLayer(tileConfigs[0].url, {{
+      maxZoom: 19,
+      attribution: tileConfigs[0].attr
+    }}).addTo(map);
 
     function showToast(msg) {{
       const el = document.getElementById("toastMsg");
       el.textContent = msg;
       el.classList.add("show");
-      clearTimeout(window.__toastTimeout);
-      window.__toastTimeout = setTimeout(() => el.classList.remove("show"), 3000);
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => el.classList.remove("show"), 3000);
     }}
 
     function escapeHtml(val) {{
@@ -497,413 +433,309 @@ def _render_map_html(
         .replace(/'/g, "&#39;");
     }}
 
-    function toggleBasemap() {{
-      if (isSatellite) {{
-        map.removeLayer(satelliteLayer);
-        streetLayer.addTo(map);
-        isSatellite = false;
-        showToast("បានប្ដូរទៅផែនទីផ្លូវ (Street)");
-      }} else {{
-        map.removeLayer(streetLayer);
-        satelliteLayer.addTo(map);
-        isSatellite = true;
-        showToast("បានប្ដូរទៅផែនទីផ្កាយរណប (Esri)");
-      }}
-    }}
-
     function toggleSettingsPanel() {{
       const panel = document.getElementById("settingsPanel");
-      panel.classList.toggle("open");
+      const btn = document.getElementById("settingsToggleBtn");
+      const isOpen = panel.classList.toggle("open");
+      btn.classList.toggle("active-dark", isOpen);
     }}
 
-    function locateMe() {{
+    function cycleTileLayer() {{
+      currentTileIdx = (currentTileIdx + 1) % tileConfigs.length;
+      map.removeLayer(activeTileLayer);
+      const cfg = tileConfigs[currentTileIdx];
+      activeTileLayer = L.tileLayer(cfg.url, {{
+        maxZoom: 19,
+        attribution: cfg.attr
+      }}).addTo(map);
+      showToast("បានប្ដូរផ្ទៃផែនទី");
+    }}
+
+    function goToMyLocation() {{
       if (!navigator.geolocation) {{
-        showToast("ឧបករណ៍មិនគាំទ្រ GPS");
+        showToast("ឧបករណ៍មិនគាំទ្រ GPS ទេ");
         return;
       }}
       navigator.geolocation.getCurrentPosition(
-        (pos) => {{
-          const lat = pos.coords.latitude;
-          const lon = pos.coords.longitude;
-          if (userLocationMarker) {{
-            map.removeLayer(userLocationMarker);
-          }}
-          userLocationMarker = L.circleMarker([lat, lon], {{
-            radius: 8,
-            color: "#ffffff",
-            weight: 2,
-            fillColor: "#2563eb",
-            fillOpacity: 1
-          }}).addTo(map).bindPopup("📍 ទីតាំងបច្ចុប្បន្នរបស់អ្នក").openPopup();
-          map.setView([lat, lon], 16);
-        }},
+        (pos) => map.setView([pos.coords.latitude, pos.coords.longitude], 16),
         () => showToast("មិនអាចទាញទីតាំងបច្ចុប្បន្នបានទេ")
       );
     }}
 
-    function parseTimestamp(tsStr) {{
-      if (!tsStr) return null;
-      const normalized = String(tsStr).trim().replace(" ", "T");
-      const dt = new Date(normalized);
-      return Number.isNaN(dt.getTime()) ? null : dt;
+    function extractDatePart(ts) {{
+      const m = String(ts || "").match(/\d{{4}}-\d{{2}}-\d{{2}}/);
+      return m ? m[0] : "";
     }}
 
-    function extractDateKey(tsStr) {{
-      if (!tsStr) return "";
-      const match = String(tsStr).match(/(\\d{{4}}-\\d{{2}}-\\d{{2}})/);
-      return match ? match[1] : "";
+    function parseTimestampDate(ts) {{
+      if (!ts) return null;
+      const normalized = String(ts).trim().replace(" ", "T");
+      const d = new Date(normalized);
+      return Number.isNaN(d.getTime()) ? null : d;
     }}
 
-    function getTimeSlotColor(dt) {{
-      if (!dt) return "#2563eb";
-      const hour = dt.getHours();
-      if (hour >= 6 && hour < 12) return "#ffffff";   // 6:00 AM - 11:59 AM
-      if (hour >= 12 && hour < 16) return "#facc15";  // 12:00 PM - 3:59 PM
-      if (hour >= 16 && hour < 18) return "#94a3b8";  // 4:00 PM - 5:59 PM
-      return "#1e293b";                               // 6:00 PM - 5:59 AM
+    function extractFareRiel(note) {{
+      const raw = String(note || "").trim();
+      if (!raw) return null;
+      const rielMatch = raw.match(/(\d[\d,\s]*(?:\.\d+)?)\s*(?:៛|រៀល)/i);
+      if (rielMatch) {{
+        return Math.round(parseFloat(rielMatch[1].replace(/[,\s]/g, "")));
+      }}
+      const kMatch = raw.match(/(\d+(?:\.\d+)?)\s*k\b/i);
+      if (kMatch) {{
+        return Math.round(parseFloat(kMatch[1]) * 1000);
+      }}
+      const numMatch = raw.match(/(\d[\d,]*)/);
+      if (numMatch) {{
+        return parseInt(numMatch[1].replace(/,/g, ""), 10);
+      }}
+      return null;
     }}
 
-    function haversineMeters(lat1, lon1, lat2, lon2) {{
+    function distanceMeters(lat1, lon1, lat2, lon2) {{
       const R = 6371000;
       const toRad = (deg) => (deg * Math.PI) / 180;
       const dLat = toRad(lat2 - lat1);
       const dLon = toRad(lon2 - lon1);
       const a =
-        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
-        Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
       return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }}
 
-    function parseNoteFare(noteStr) {{
-      const raw = String(noteStr || "").trim();
-      if (!raw) return null;
-
-      const rielMatch = raw.match(/(\\d[\\d,\\s]*(?:\\.\\d+)?)\\s*(?:៛|រៀល)/i);
-      if (rielMatch) {{
-        const val = parseFloat(rielMatch[1].replace(/[,\\s]/g, ""));
-        return Number.isNaN(val) ? null : Math.round(val);
-      }}
-
-      const kMatch = raw.match(/(\\d+(?:\\.\\d+)?)\\s*k\\b/i);
-      if (kMatch) {{
-        const val = parseFloat(kMatch[1]);
-        return Number.isNaN(val) ? null : Math.round(val * 1000);
-      }}
-
-      const numMatch = raw.match(/(\\d[\\d,]*)/);
-      if (numMatch) {{
-        const val = parseInt(numMatch[1].replace(/,/g, ""), 10);
-        return Number.isNaN(val) ? null : val;
-      }}
-
-      return null;
+    function getTimeColor(ts, isFirst, isLast) {{
+      if (isFirst) return "#16a34a";
+      if (isLast) return "#ef4444";
+      const d = parseTimestampDate(ts);
+      const hour = d ? d.getHours() : 12;
+      if (hour >= 6 && hour < 12) return "#ffffff";
+      if (hour >= 12 && hour < 16) return "#facc15";
+      if (hour >= 16 && hour < 18) return "#cbd5e1";
+      return "#111827";
     }}
 
-    function formatDurationKhmer(totalMinutes) {{
-      const mins = Math.max(0, Math.round(totalMinutes));
-      const hours = Math.floor(mins / 60);
-      const remMins = mins % 60;
-      if (hours > 0) {{
-        return `${{hours}} ម៉ ${{remMins}} នាទី`;
-      }}
-      return `${{remMins}} នាទី`;
-    }}
-
-    function formatDistanceKhmer(meters) {{
-      if (meters >= 1000) {{
-        return `${{(meters / 1000).toFixed(2)}} km`;
-      }}
-      return `${{Math.round(meters)}} m`;
-    }}
-
-    function populateDateFilter() {{
-      const selectEl = document.getElementById("dateFilter");
-      const currentVal = selectEl.value;
+    function rebuildDateFilterOptions() {{
+      const select = document.getElementById("dateFilterSelect");
+      const prevVal = select.value || "__ALL__";
       const dateCounts = new Map();
-
       allPoints.forEach((pt) => {{
-        const dKey = extractDateKey(pt.timestamp);
-        if (dKey) {{
-          dateCounts.set(dKey, (dateCounts.get(dKey) || 0) + 1);
-        }}
+        const day = extractDatePart(pt.timestamp);
+        if (day) dateCounts.set(day, (dateCounts.get(day) || 0) + 1);
       }});
 
-      const sortedDates = Array.from(dateCounts.keys()).sort();
-      selectEl.innerHTML = "";
-
-      const allOpt = document.createElement("option");
-      allOpt.value = "__ALL__";
-      allOpt.textContent = `ថ្ងៃទាំងអស់ (Pin នៅសល់ ${{allPoints.length}})`;
-      selectEl.appendChild(allOpt);
-
-      sortedDates.forEach((dKey) => {{
+      select.innerHTML = `<option value="__ALL__">ថ្ងៃទាំងអស់ (Pin នៅសល់ ${{allPoints.length}})</option>`;
+      for (const [day, cnt] of dateCounts.entries()) {{
         const opt = document.createElement("option");
-        opt.value = dKey;
-        opt.textContent = `${{dKey}} (${{dateCounts.get(dKey)}} Pin)`;
-        selectEl.appendChild(opt);
-      }});
-
-      if (Array.from(selectEl.options).some((o) => o.value === currentVal)) {{
-        selectEl.value = currentVal;
-      }} else {{
-        selectEl.value = "__ALL__";
+        opt.value = day;
+        opt.textContent = `${{day}} (${{cnt}} Pin)`;
+        select.appendChild(opt);
       }}
+      select.value = Array.from(dateCounts.keys()).includes(prevVal) ? prevVal : "__ALL__";
     }}
 
-    function computeStatsAndStops(pts) {{
-      let totalDistM = 0;
-      let totalMins = 0;
+    function updateSummaryStats(pts) {{
+      let totalDist = 0;
       let stopCount = 0;
       let totalFare = 0;
-      let notePinCount = 0;
+      let notedCount = 0;
 
-      pts.forEach((pt, idx) => {{
-        if (pt.note && String(pt.note).trim() !== "") {{
-          notePinCount += 1;
-          const fare = parseNoteFare(pt.note);
-          if (fare !== null) totalFare += fare;
-        }}
+      for (let i = 0; i < pts.length; i++) {{
+        const fare = extractFareRiel(pts[i].note);
+        if (String(pts[i].note || "").trim()) notedCount += 1;
+        if (fare !== null) totalFare += fare;
 
-        if (idx > 0) {{
-          const prev = pts[idx - 1];
-          totalDistM += haversineMeters(prev.lat, prev.lon, pt.lat, pt.lon);
-
-          const dtPrev = parseTimestamp(prev.timestamp);
-          const dtCurr = parseTimestamp(pt.timestamp);
-          if (dtPrev && dtCurr) {{
-            const diffMins = (dtCurr.getTime() - dtPrev.getTime()) / 60000;
-            if (diffMins > 0 && diffMins < 1440) {{
-              totalMins += diffMins;
-              if (diffMins >= 15) {{
-                stopCount += 1;
-              }}
-            }}
+        if (i > 0) {{
+          totalDist += distanceMeters(pts[i - 1].lat, pts[i - 1].lon, pts[i].lat, pts[i].lon);
+          const dPrev = parseTimestampDate(pts[i - 1].timestamp);
+          const dCurr = parseTimestampDate(pts[i].timestamp);
+          if (dPrev && dCurr && (dCurr - dPrev) / 60000 >= 15) {{
+            stopCount += 1;
           }}
         }}
+      }}
+
+      let minMs = null;
+      let maxMs = null;
+      pts.forEach((p) => {{
+        const d = parseTimestampDate(p.timestamp);
+        if (d) {{
+          const ms = d.getTime();
+          if (minMs === null || ms < minMs) minMs = ms;
+          if (maxMs === null || ms > maxMs) maxMs = ms;
+        }}
       }});
 
-      return {{
-        totalDistM,
-        totalMins,
-        stopCount,
-        totalFare,
-        notePinCount
-      }};
+      let durText = "0 ម៉ 0 នាទី";
+      if (minMs !== null && maxMs !== null && maxMs > minMs) {{
+        const totalMins = Math.floor((maxMs - minMs) / 60000);
+        const hrs = Math.floor(totalMins / 60);
+        const mins = totalMins % 60;
+        durText = `${{hrs}} ម៉ ${{mins}} នាទី`;
+      }}
+
+      const distText = totalDist >= 1000
+        ? `${{(totalDist / 1000).toFixed(2)}} km`
+        : `${{Math.round(totalDist)}} m`;
+
+      document.getElementById("panelRemCount").textContent = String(allPoints.length);
+      document.getElementById("sumDist").textContent = distText;
+      document.getElementById("sumDur").textContent = durText;
+      document.getElementById("sumStops").textContent = `${{stopCount}} កន្លែង`;
+      document.getElementById("sumFare").textContent = `${{totalFare.toLocaleString()}}៛`;
+      document.getElementById("sumNoted").textContent = `${{notedCount}}/${{pts.length}} Pin មាន Note`;
     }}
 
-    function updateSummaryUI(pts) {{
-      document.getElementById("remainBadge").textContent = `Pin នៅសល់៖ ${{allPoints.length}}`;
-      const stats = computeStatsAndStops(pts);
-      document.getElementById("statDistance").textContent = `📏 ចម្ងាយ៖ ${{formatDistanceKhmer(stats.totalDistM)}}`;
-      document.getElementById("statDuration").textContent = `⏱️ រយៈពេល៖ ${{formatDurationKhmer(stats.totalMins)}}`;
-      document.getElementById("statStops").textContent = `🛑 ឈប់ (≥15នាទី)៖ ${{stats.stopCount}} កន្លែង`;
-      document.getElementById("statFare").textContent =
-        `💰 តម្លៃភ្ញៀវសរុប៖ ${{stats.totalFare.toLocaleString()}}៛ (${{stats.notePinCount}}/${{pts.length}} Pin មាន Note)`;
-    }}
-
-    function populateOrderSelect(pts) {{
-      const orderEl = document.getElementById("pinOrderSelect");
-      orderEl.innerHTML = "";
-
+    function rebuildPinSeqSelect(pts) {{
+      const seqSel = document.getElementById("pinSeqSelect");
+      seqSel.innerHTML = "";
       if (pts.length === 0) {{
         const opt = document.createElement("option");
-        opt.value = "";
-        opt.textContent = "-- គ្មាន Pin --";
-        orderEl.appendChild(opt);
+        opt.value = "-1";
+        opt.textContent = "មិនមាន Pin";
+        seqSel.appendChild(opt);
         return;
       }}
-
       pts.forEach((pt, idx) => {{
+        const isLast = idx === pts.length - 1;
         const opt = document.createElement("option");
         opt.value = String(idx);
-        const isLast = idx === pts.length - 1;
-        const tag = isLast ? " [ចុងក្រោយ]" : (idx === 0 ? " [ចាប់ផ្តើម]" : "");
-        opt.textContent = `លំដាប់ #${{idx + 1}}/${{pts.length}}${{tag}} | ${{pt.timestamp || "-"}}`;
-        orderEl.appendChild(opt);
+        opt.textContent = `លំដាប់ #${{idx + 1}}/${{pts.length}}${{isLast ? " [ចុងក្រោយ]" : ""}} | ${{pt.timestamp || "-"}}`;
+        seqSel.appendChild(opt);
       }});
-
-      if (selectedFilteredIdx !== null && pts[selectedFilteredIdx]) {{
-        orderEl.value = String(selectedFilteredIdx);
+      if (selectedIdx < 0 || selectedIdx >= pts.length) {{
+        selectedIdx = pts.length - 1;
       }}
+      seqSel.value = String(selectedIdx);
     }}
 
-    function updateDetailCard(pts) {{
+    function renderSelectedDetail(pts) {{
       const card = document.getElementById("pinDetailCard");
-      const showDbId = document.getElementById("chkDbId").checked;
-
-      if (!pts || pts.length === 0 || selectedFilteredIdx === null || !pts[selectedFilteredIdx]) {{
-        card.innerHTML = `<div class="detail-muted">មិនទាន់មាន Pin ដើម្បីបង្ហាញ</div>`;
+      const showDbId = document.getElementById("showDbIdCheck").checked;
+      if (pts.length === 0 || selectedIdx < 0 || !pts[selectedIdx]) {{
+        card.innerHTML = `<div>មិនមាន Pin ដែលត្រូវបង្ហាញទេ។</div>`;
         return;
       }}
-
-      const pt = pts[selectedFilteredIdx];
-      const noteText = pt.note && String(pt.note).trim() !== ""
-        ? escapeHtml(pt.note)
-        : "មិនទាន់កំណត់";
-
-      const stats = computeStatsAndStops(pts);
-      const dbIdLine = showDbId ? `<div>🗄️ DB ID: ${{pt.id ?? "-"}}</div>` : "";
+      const pt = pts[selectedIdx];
+      const noteDisplay = String(pt.note || "").trim() || "មិនទាន់កំណត់";
+      const fareVal = extractFareRiel(pt.note);
+      const fareDisplay = fareVal !== null ? `${{fareVal.toLocaleString()}}៛` : "មិនទាន់កំណត់";
+      const dbIdLine = showDbId ? `<div>DB ID: ${{pt.id ?? "-"}}</div>` : "";
 
       card.innerHTML =
-        `<div>លំដាប់ Pin៖ #${{selectedFilteredIdx + 1}} / ${{pts.length}} (នៅសល់៖ ${{allPoints.length}} Pin)</div>` +
-        `<div>Note៖ ${{noteText}}</div>` +
-        `<div>បូកដល់ Pin #${{selectedFilteredIdx + 1}}៖ ${{stats.totalFare.toLocaleString()}}៛</div>` +
+        `<div>លំដាប់ Pin៖ #${{selectedIdx + 1}} / ${{pts.length}} (នៅសល់៖ ${{allPoints.length}} Pin)</div>` +
+        `<div>Note៖ ${{escapeHtml(noteDisplay)}}</div>` +
+        `<div>បូកដល់ Pin #${{selectedIdx + 1}}៖ ${{fareDisplay}}</div>` +
         `<div>ម៉ោង៖ ${{escapeHtml(pt.timestamp || "-")}}</div>` +
         `<div>កូអរដោនេ៖ ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}</div>` +
-        dbIdLine +
-        `<div class="detail-actions">` +
-        `  <button class="mini-btn mini-btn-del" onclick="deleteCurrentSelectedPin()">🗑️ លុប Pin នេះ</button>` +
-        `  <button class="mini-btn mini-btn-clear" onclick="clearAllUserPins()">🧹 លុប Pin ទាំងអស់</button>` +
-        `</div>`;
-    }}
-
-    function onDateFilterChange() {{
-      selectedFilteredIdx = null;
-      renderFilteredMap();
-    }}
-
-    function onShowDbIdChange() {{
-      updateDetailCard(filteredPoints);
-      renderFilteredMap();
-    }}
-
-    function onSelectOrderChange() {{
-      const val = document.getElementById("pinOrderSelect").value;
-      if (val === "") return;
-      const idx = parseInt(val, 10);
-      if (!Number.isNaN(idx) && filteredPoints[idx]) {{
-        selectedFilteredIdx = idx;
-        const pt = filteredPoints[idx];
-        map.setView([pt.lat, pt.lon], Math.max(map.getZoom(), 16));
-        updateDetailCard(filteredPoints);
-      }}
+        dbIdLine;
     }}
 
     function renderFilteredMap() {{
-      const selectedDate = document.getElementById("dateFilter").value;
-      const showRoute = document.getElementById("chkRoute").checked;
-      const showDbId = document.getElementById("chkDbId").checked;
-
-      filteredPoints = selectedDate === "__ALL__"
+      const dayVal = document.getElementById("dateFilterSelect").value;
+      filteredPoints = dayVal === "__ALL__"
         ? [...allPoints]
-        : allPoints.filter((pt) => extractDateKey(pt.timestamp) === selectedDate);
+        : allPoints.filter((pt) => extractDatePart(pt.timestamp) === dayVal);
 
-      if (filteredPoints.length === 0) {{
-        selectedFilteredIdx = null;
-      }} else if (selectedFilteredIdx === null || selectedFilteredIdx >= filteredPoints.length) {{
-        selectedFilteredIdx = filteredPoints.length - 1;
+      if (selectedIdx >= filteredPoints.length) {{
+        selectedIdx = Math.max(0, filteredPoints.length - 1);
       }}
 
-      mapObjects.forEach((layer) => map.removeLayer(layer));
-      mapObjects = [];
-
-      const latLngs = filteredPoints.map((pt) => [pt.lat, pt.lon]);
-
-      if (showRoute && latLngs.length >= 2) {{
-        const polyline = L.polyline(latLngs, {{
-          color: "#2563eb",
-          weight: 4,
-          opacity: 0.85
-        }}).addTo(map);
-        mapObjects.push(polyline);
+      mapLayers.forEach((l) => map.removeLayer(l));
+      mapLayers = [];
+      if (routePolyline) {{
+        map.removeLayer(routePolyline);
+        routePolyline = null;
       }}
 
+      updateSummaryStats(filteredPoints);
+      rebuildPinSeqSelect(filteredPoints);
+      renderSelectedDetail(filteredPoints);
+
+      const latLngs = [];
       filteredPoints.forEach((pt, idx) => {{
-        const dt = parseTimestamp(pt.timestamp);
-        const isStart = idx === 0;
-        const isEnd = idx === filteredPoints.length - 1;
+        const ll = [pt.lat, pt.lon];
+        latLngs.push(ll);
+        const isFirst = idx === 0;
+        const isLast = idx === filteredPoints.length - 1;
+        const isSel = idx === selectedIdx;
+        const fill = getTimeColor(pt.timestamp, isFirst, isLast);
 
-        let fillColor = getTimeSlotColor(dt);
-        let strokeColor = "#0f172a";
-        let radius = 7;
-
-        if (isStart) {{
-          fillColor = "#16a34a";
-          strokeColor = "#14532d";
-          radius = 8;
-        }} else if (isEnd) {{
-          fillColor = "#dc2626";
-          strokeColor = "#7f1d1d";
-          radius = 8;
-        }}
-
-        const marker = L.circleMarker([pt.lat, pt.lon], {{
-          radius,
-          color: strokeColor,
-          weight: 2,
-          fillColor,
+        const marker = L.circleMarker(ll, {{
+          radius: isSel ? 9 : 7,
+          color: isSel ? "#2563eb" : "#1e293b",
+          weight: isSel ? 3 : 1.5,
+          fillColor: fill,
           fillOpacity: 0.95
         }}).addTo(map);
 
-        const noteHtml = pt.note ? `<br/>Note: <strong>${{escapeHtml(pt.note)}}</strong>` : "";
-        const dbHtml = showDbId ? `<br/>DB ID: ${{pt.id ?? "-"}}` : "";
-
-        marker.bindPopup(
-          `<div style="font-size:12px;line-height:1.5;">` +
-          `<strong>#${{idx + 1}} / ${{filteredPoints.length}}</strong>${{noteHtml}}${{dbHtml}}<br/>` +
-          `ម៉ោង: ${{escapeHtml(pt.timestamp || "-")}}<br/>` +
-          `${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}` +
-          `</div>`
-        );
-
         marker.on("click", () => {{
-          selectedFilteredIdx = idx;
-          document.getElementById("pinOrderSelect").value = String(idx);
-          updateDetailCard(filteredPoints);
-          marker.openPopup();
+          selectedIdx = idx;
+          document.getElementById("pinSeqSelect").value = String(idx);
+          renderSelectedDetail(filteredPoints);
+          renderFilteredMap();
         }});
 
-        mapObjects.push(marker);
+        mapLayers.push(marker);
       }});
 
-      if (latLngs.length > 0 && !window.__hasFittedInitialBounds) {{
-        map.fitBounds(L.latLngBounds(latLngs), {{ padding: [45, 45], maxZoom: 16 }});
-        window.__hasFittedInitialBounds = true;
+      if (document.getElementById("routeLineCheck").checked && latLngs.length > 1) {{
+        routePolyline = L.polyline(latLngs, {{
+          color: "#2563eb",
+          weight: 3,
+          opacity: 0.8
+        }}).addTo(map);
       }}
-
-      updateSummaryUI(filteredPoints);
-      populateOrderSelect(filteredPoints);
-      updateDetailCard(filteredPoints);
     }}
 
-    async function deleteCurrentSelectedPin() {{
-      if (selectedFilteredIdx === null || !filteredPoints[selectedFilteredIdx]) return;
-      const pt = filteredPoints[selectedFilteredIdx];
+    function onDateFilterChange() {{
+      selectedIdx = 0;
+      renderFilteredMap();
+    }}
 
+    function onPinSeqChange() {{
+      const val = parseInt(document.getElementById("pinSeqSelect").value, 10);
+      if (!Number.isNaN(val) && val >= 0 && val < filteredPoints.length) {{
+        selectedIdx = val;
+        const pt = filteredPoints[val];
+        map.setView([pt.lat, pt.lon], Math.max(map.getZoom(), 15));
+        renderSelectedDetail(filteredPoints);
+        renderFilteredMap();
+      }}
+    }}
+
+    async function deleteSelectedPin() {{
+      if (filteredPoints.length === 0 || !filteredPoints[selectedIdx]) {{
+        showToast("មិនមាន Pin ដើម្បីលុបទេ");
+        return;
+      }}
+      const targetPt = filteredPoints[selectedIdx];
       const resp = await fetch("/api/delete-pin", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{
           user_id: TARGET_USER_ID,
           mode: MAP_MODE,
-          pin_id: pt.id,
-          lat: pt.lat,
-          lon: pt.lon,
-          timestamp: pt.timestamp
+          pin_id: targetPt.id,
+          lat: targetPt.lat,
+          lon: targetPt.lon,
+          timestamp: targetPt.timestamp
         }})
       }});
       const data = await resp.json();
       if (resp.ok && data.ok) {{
-        allPoints = allPoints.filter((item) => {{
-          if (pt.id !== null && item.id !== null) {{
-            return item.id !== pt.id;
-          }}
-          return !(item.lat === pt.lat && item.lon === pt.lon && item.timestamp === pt.timestamp);
-        }});
-        selectedFilteredIdx = null;
-        populateDateFilter();
+        allPoints = allPoints.filter((p) => p !== targetPt);
+        selectedIdx = 0;
+        rebuildDateFilterOptions();
         renderFilteredMap();
-        showToast("បានលុប Pin រួចរាល់");
+        showToast(data.message || "បានលុប Pin");
       }} else {{
         showToast(data.message || "មិនអាចលុប Pin បានទេ");
       }}
     }}
 
-    async function clearAllUserPins() {{
+    async function clearAllPins() {{
       if (allPoints.length === 0) return;
-      if (!window.confirm(`លុប Pin ទាំងអស់ (${{allPoints.length}} Pin) មែនទេ?`)) return;
-
+      if (!window.confirm("តើអ្នកចង់លុប Pin ទាំងអស់មែនទេ?")) return;
       const resp = await fetch("/api/clear-pins", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
@@ -915,16 +747,15 @@ def _render_map_html(
       const data = await resp.json();
       if (resp.ok && data.ok) {{
         allPoints = [];
-        selectedFilteredIdx = null;
-        populateDateFilter();
+        selectedIdx = 0;
+        rebuildDateFilterOptions();
         renderFilteredMap();
-        showToast("បានលុប Pin ទាំងអស់រួចរាល់");
-      }} else {{
-        showToast(data.message || "មិនអាចលុប Pin ទាំងអស់បានទេ");
+        showToast(data.message || "បានលុប Pin ទាំងអស់");
       }}
     }}
 
-    populateDateFilter();
+    rebuildDateFilterOptions();
+    selectedIdx = Math.max(0, allPoints.length - 1);
     renderFilteredMap();
   </script>
 </body>
