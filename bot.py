@@ -268,7 +268,7 @@ def register_or_get_user(user_id: int, now: datetime) -> tuple[bool, bool, bool,
 
 
 def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
-    """ទាញចំនួន Pin សរុប និងកូអរដោនេចុងក្រោយរបស់ user_id។"""
+    """ទាញចំនួន Pin ដែលនៅសល់ (មិនរាប់បញ្ចូល Pin ដែលបានលុប) និងកូអរដោនេចុងក្រោយរបស់ user_id។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -276,7 +276,7 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
             "SELECT COUNT(*) FROM locations WHERE user_id = ?",
             (user_id,),
         )
-        total_pins = int(cursor.fetchone()[0])
+        remaining_pins = int(cursor.fetchone()[0])
 
         cursor.execute(
             """
@@ -291,9 +291,43 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         last_row = cursor.fetchone()
         last_lat = float(last_row[0]) if last_row else None
         last_lon = float(last_row[1]) if last_row else None
-        return total_pins, last_lat, last_lon
+        return remaining_pins, last_lat, last_lon
     finally:
         conn.close()
+
+
+def delete_user_pins(user_id: int) -> int:
+    """លុប Pin ទាំងអស់របស់ user_id ហើយត្រឡប់ចំនួន Pin ដែលបានលុប។"""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM locations WHERE user_id = ?",
+            (user_id,),
+        )
+        deleted_count = int(cursor.rowcount)
+        conn.commit()
+        return deleted_count
+    finally:
+        conn.close()
+
+
+async def rebuild_user_map(user_id: int) -> None:
+    """បង្កើត/ធ្វើបច្ចុប្បន្នភាព Map HTML ផ្អែកលើ Pin ដែលនៅសល់ក្នុង DB។"""
+    if build_map is None:
+        return
+    async with _map_lock:
+        try:
+            map_file = MAPS_DIR / f"map_{user_id}.html"
+            await asyncio.to_thread(
+                build_map,
+                user_id=user_id,
+                db_path=DB_PATH,
+                output_path=map_file,
+                output_dir=MAPS_DIR,
+            )
+        except Exception as exc:
+            logger.error("Failed to build map for user %s: %s", user_id, exc)
 
 
 def get_users_summary_and_page(
@@ -324,14 +358,14 @@ def get_users_summary_and_page(
     active_count = 0
     pending_or_disabled_count = 0
     expired_count = 0
-    total_pins_all = 0
+    remaining_pins_all = 0
 
     parsed_rows: list[tuple[int, int, str, int]] = []
     for uid_raw, active_raw, paid_until_str, pins_raw in all_rows:
         uid = int(uid_raw)
         is_active = int(active_raw) == 1
         pins = int(pins_raw)
-        total_pins_all += pins
+        remaining_pins_all += pins
 
         try:
             paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
@@ -357,7 +391,7 @@ def get_users_summary_and_page(
         "active": active_count,
         "pending_or_disabled": pending_or_disabled_count,
         "expired": expired_count,
-        "total_pins": total_pins_all,
+        "remaining_pins": remaining_pins_all,
         "page": safe_page,
     }
     return summary, parsed_rows[start_idx:end_idx], total_pages
@@ -383,7 +417,7 @@ def get_single_user_details(
             "SELECT COUNT(*) FROM locations WHERE user_id = ?",
             (target_user_id,),
         )
-        total_pins = int(cursor.fetchone()[0])
+        remaining_pins = int(cursor.fetchone()[0])
 
         cursor.execute(
             """
@@ -403,14 +437,14 @@ def get_single_user_details(
     last_lon = float(loc_row[1]) if loc_row else None
 
     if sub_row is None:
-        return False, 0, None, None, total_pins, last_lat, last_lon
+        return False, 0, None, None, remaining_pins, last_lat, last_lon
 
     return (
         True,
         int(sub_row[2]),
         str(sub_row[0]),
         str(sub_row[1]),
-        total_pins,
+        remaining_pins,
         last_lat,
         last_lon,
     )
@@ -556,9 +590,9 @@ def save_location_keep_history(
             "SELECT COUNT(*) FROM locations WHERE user_id = ?",
             (user_id,),
         )
-        total_pins = int(cursor.fetchone()[0])
+        remaining_pins = int(cursor.fetchone()[0])
         conn.commit()
-        return total_pins
+        return remaining_pins
     finally:
         conn.close()
 
@@ -672,7 +706,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "📋 បញ្ជី User ទាំងអស់ (MotoTrackKhmer)",
         f"• User សរុប៖ {summary['total_users']} នាក់",
         f"• 🟢 កំពុងដំណើរការ៖ {summary['active']} | 🟡 រង់ចាំ/បិទ៖ {summary['pending_or_disabled']} | 🔴 ផុតកំណត់៖ {summary['expired']}",
-        f"• 📍 Pin សរុបទាំងអស់៖ {summary['total_pins']} Pin",
+        f"• 📍 Pin ដែលនៅសល់ទាំងអស់៖ {summary['remaining_pins']} Pin",
         f"• ទំព័រ៖ {summary['page']}/{total_pages}",
         "",
     ]
@@ -691,7 +725,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             badge = "🟢 Active"
 
         lines.append(
-            f"• ID <code>{uid}</code> | {badge} | ដល់ {paid_dt:%Y-%m-%d %H:%M} | 📍 {pin_count} Pin"
+            f"• ID <code>{uid}</code> | {badge} | ដល់ {paid_dt:%Y-%m-%d %H:%M} | 📍 នៅសល់ {pin_count} Pin"
         )
 
     lines.append("\nប្រើ /user &lt;user_id&gt; ដើម្បីមើលព័ត៌មានលម្អិត។")
@@ -728,11 +762,11 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     now = kh_now()
-    exists, is_active_val, started_at, paid_until_str, total_pins, last_lat, last_lon = (
+    exists, is_active_val, started_at, paid_until_str, remaining_pins, last_lat, last_lon = (
         get_single_user_details(target_user_id)
     )
 
-    if not exists and total_pins == 0:
+    if not exists and remaining_pins == 0:
         await update.message.reply_text(
             f"រកមិនឃើញទិន្នន័យសម្រាប់ Account ID {target_user_id} ទេ។",
             protect_content=True,
@@ -756,7 +790,7 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         status_text = f"🟢 កំពុងដំណើរការ (នៅសល់ {format_remaining_time(paid_dt, now)})"
 
     map_line = ""
-    if total_pins > 0 and last_lat is not None and last_lon is not None:
+    if remaining_pins > 0 and last_lat is not None and last_lon is not None:
         map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
         map_line = f"\n• ផែនទីចុងក្រោយ៖ {map_url}"
 
@@ -771,9 +805,47 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"• ស្ថានភាព៖ {status_text}\n"
         f"• ចាប់ផ្តើម៖ {started_at or 'មិនទាន់មាន'}\n"
         f"• ផុតកំណត់៖ {paid_dt:%Y-%m-%d %H:%M}\n"
-        f"• Pin សរុប៖ {total_pins} Pin\n"
+        f"• Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
         f"• កូអរដោនេចុងក្រោយ៖ {coord_line}{map_line}",
         parse_mode="HTML",
+        protect_content=True,
+    )
+
+
+async def clear_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """លុប Pin ដែលមាន ហើយ update ចំនួន Pin ដែលនៅសល់ (0 Pin) និងផែនទីភ្លាមៗ។"""
+    if not update.message or not update.effective_user:
+        return
+
+    sender_id = update.effective_user.id
+    args = context.args or []
+
+    if args:
+        if sender_id != ADMIN_USER_ID:
+            await update.message.reply_text(
+                "អ្នកអាចលុបបានតែ Pin របស់គណនីផ្ទាល់ខ្លួនប៉ុណ្ណោះ។ វាយ /clear_pins",
+                protect_content=True,
+            )
+            return
+        try:
+            target_user_id = int(args[0])
+        except ValueError:
+            await update.message.reply_text(
+                "user_id ត្រូវជាលេខ។ ឧទាហរណ៍៖ /clear_pins 123456789",
+                protect_content=True,
+            )
+            return
+    else:
+        target_user_id = sender_id
+
+    deleted_count = delete_user_pins(target_user_id)
+    remaining_pins, _, _ = get_user_location_stats(target_user_id)
+    await rebuild_user_map(target_user_id)
+
+    await update.message.reply_text(
+        f"🗑️ បានលុប Pin ចំនួន {deleted_count} Pin រួចរាល់ (សម្រាប់ ID {target_user_id})។\n"
+        f"📍 Pin ដែលនៅសល់បច្ចុប្បន្ន៖ {remaining_pins} Pin\n"
+        f"🗺️ ផែនទីត្រូវបាន Update តាម Pin ដែលនៅសល់។",
         protect_content=True,
     )
 
@@ -849,7 +921,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = update.effective_user.id
     now = kh_now()
     allowed, is_pending_or_disabled, paid_until = check_user_access(user_id, now)
-    total_pins, _, _ = get_user_location_stats(user_id)
+    remaining_pins, _, _ = get_user_location_stats(user_id)
 
     if paid_until is None or is_pending_or_disabled:
         until_text = (
@@ -861,7 +933,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🆔 Account ID: {user_id}\n"
             f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin\n"
             f"⏳ សុពលភាព៖ {until_text}\n"
-            f"📍 Pin សរុប៖ {total_pins} Pin\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
             f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
             f"ដើម្បីបើកប្រើប្រាស់។",
             protect_content=True,
@@ -875,7 +947,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🟢 ស្ថានភាព៖ កំពុងដំណើរការ\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {rem_text}\n"
-            f"📍 Pin សរុប៖ {total_pins} Pin\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
             f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}",
             protect_content=True,
         )
@@ -883,7 +955,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text(
             f"🆔 Account ID: {user_id}\n"
             f"🔴 ស្ថានភាព៖ ផុតកំណត់នៅ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-            f"📍 Pin សរុប៖ {total_pins} Pin\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
             f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់។",
             protect_content=True,
         )
@@ -896,7 +968,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     user_id = update.effective_user.id
     now = kh_now()
     is_new_user, is_active, is_time_valid, paid_until = register_or_get_user(user_id, now)
-    total_pins, last_lat, last_lon = get_user_location_stats(user_id)
+    remaining_pins, last_lat, last_lon = get_user_location_stats(user_id)
 
     keyboard = ReplyKeyboardMarkup(
         [[KeyboardButton("📍 ផ្ញើទីតាំងបច្ចុប្បន្ន", request_location=True)]],
@@ -904,7 +976,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
     map_line = ""
-    if total_pins > 0 and last_lat is not None and last_lon is not None:
+    if remaining_pins > 0 and last_lat is not None and last_lon is not None:
         map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
         map_line = f"\n🗺️ ផែនទីចុងក្រោយ៖ {map_url}"
 
@@ -922,7 +994,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"🟢 ស្ថានភាព៖ បាន Approve និងកំពុងដំណើរការ។\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {remaining_text}\n"
-            f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin{map_line}\n"
             f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}\n\n"
             f"សូមចុចប៊ូតុងខាងក្រោម ដើម្បីផ្ញើទីតាំង GPS។"
         )
@@ -931,7 +1003,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"{header}\n\n"
             f"🆔 Account ID: {user_id}\n"
             f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin។\n"
-            f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin{map_line}\n\n"
             f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
             f"ដើម្បីបើកសិទ្ធិប្រើប្រាស់។"
         )
@@ -941,7 +1013,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"🆔 Account ID: {user_id}\n"
             f"🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។\n"
             f"📅 ផុតកំណត់នៅ៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-            f"📍 Pin ដែលបានរក្សាទុក៖ {total_pins} Pin{map_line}\n\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin{map_line}\n\n"
             f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
         )
 
@@ -1035,28 +1107,17 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.message.reply_text(message, protect_content=True)
         return
 
-    # រក្សាទុក Location
-    total_pins = save_location_keep_history(user_id, lat, lon, now_str)
+    # រក្សាទុក Location ហើយរាប់តែ Pin ដែលនៅសល់ក្នុង DB
+    remaining_pins = save_location_keep_history(user_id, lat, lon, now_str)
 
     # បង្កើត Map HTML ដោយផ្គូផ្គង signature ជាមួយ export_map.py
-    if build_map is not None:
-        async with _map_lock:
-            try:
-                map_file = MAPS_DIR / f"map_{user_id}.html"
-                build_map(
-                    user_id=user_id,
-                    db_path=DB_PATH,
-                    output_path=map_file,
-                    output_dir=MAPS_DIR,
-                )
-            except Exception as exc:
-                logger.error("Failed to build map for user %s: %s", user_id, exc)
+    await rebuild_user_map(user_id)
 
     map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
     rem_text = format_remaining_time(paid_until, now)
 
     await update.message.reply_text(
-        f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ!📍 (Pin សរុប៖ {total_pins})\n"
+        f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ!📍 (Pin ដែលនៅសល់៖ {remaining_pins} Pin)\n"
         f"🕒 ម៉ោង៖ {now_str}\n"
         f"⏳ សុពលភាពនៅសល់៖ {rem_text}\n\n"
         f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
@@ -1083,6 +1144,7 @@ def main() -> None:
     # Add Handlers
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("status", status_command))
+    application.add_handler(CommandHandler("clear_pins", clear_pins_command))
     application.add_handler(CommandHandler("approve", approve_command))
     application.add_handler(CommandHandler("enable", enable_command))
     application.add_handler(CommandHandler("disable", disable_command))
