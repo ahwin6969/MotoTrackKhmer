@@ -546,7 +546,69 @@ def _render_map_html(
     const INITIAL_POINTS = {points_json};
     const TARGET_USER_ID = resolveInitialUserId({int(effective_target_uid)}, INITIAL_POINTS);
     const MAP_MODE = "live";
-    let allPoints = INITIAL_POINTS;
+    const DELETED_STORAGE_KEY = `mototrack_deleted_pins_${{TARGET_USER_ID || "all"}}`;
+    const CLEARED_ALL_KEY = `mototrack_cleared_all_${{TARGET_USER_ID || "all"}}`;
+
+    function getPinSignature(pt) {{
+      const idPart = pt && pt.id !== null && pt.id !== undefined ? `id:${{pt.id}}` : "";
+      const latPart = pt && typeof pt.lat === "number" ? pt.lat.toFixed(6) : String(pt.lat || "");
+      const lonPart = pt && typeof pt.lon === "number" ? pt.lon.toFixed(6) : String(pt.lon || "");
+      const tsPart = String(pt && pt.timestamp ? pt.timestamp : "").trim();
+      return `${{idPart}}|${{latPart}},${{lonPart}}|${{tsPart}}`;
+    }}
+
+    function loadDeletedPinSet() {{
+      try {{
+        const raw = sessionStorage.getItem(DELETED_STORAGE_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(arr) ? arr : []);
+      }} catch (_) {{
+        return new Set();
+      }}
+    }}
+
+    function saveDeletedPinSig(sig) {{
+      const set = loadDeletedPinSet();
+      set.add(sig);
+      try {{
+        sessionStorage.setItem(DELETED_STORAGE_KEY, JSON.stringify(Array.from(set)));
+      }} catch (_) {{}}
+    }}
+
+    function isClearedAllActive() {{
+      try {{
+        return sessionStorage.getItem(CLEARED_ALL_KEY) === "1";
+      }} catch (_) {{
+        return false;
+      }}
+    }}
+
+    function setClearedAllActive(val) {{
+      try {{
+        if (val) {{
+          sessionStorage.setItem(CLEARED_ALL_KEY, "1");
+          sessionStorage.removeItem(DELETED_STORAGE_KEY);
+        }} else {{
+          sessionStorage.removeItem(CLEARED_ALL_KEY);
+        }}
+      }} catch (_) {{}}
+    }}
+
+    function filterOutDeletedPins(pts) {{
+      if (!Array.isArray(pts) || pts.length === 0) return [];
+      const deletedSet = loadDeletedPinSet();
+      const clearedAll = isClearedAllActive();
+      const filtered = [];
+      pts.forEach((pt) => {{
+        const sig = getPinSignature(pt);
+        if (deletedSet.has(sig)) return;
+        if (clearedAll && (!pt.id || Number(pt.id) <= 0)) return;
+        filtered.push(pt);
+      }});
+      return filtered;
+    }}
+
+    let allPoints = filterOutDeletedPins(INITIAL_POINTS);
     let selectedDateFilter = "ALL";
     let selectedIdx = Math.max(0, allPoints.length - 1);
     let myLatLng = null;
@@ -555,6 +617,7 @@ def _render_map_html(
     let watchId = null;
     let markerLayers = [];
     let directionLine = null;
+    let directionCoords = null;
     let showDirectionOnMap = false;
     let dirRenderSeq = 0;
 
@@ -726,17 +789,40 @@ def _render_map_html(
       return (toDeg(Math.atan2(y, x)) + 360) % 360;
     }}
 
-    function getUserArrowAngleDeg() {{
-      const points = getFilteredPoints();
-      const targetPt =
-        points.length > 0 && selectedIdx >= 0 && points[selectedIdx]
-          ? points[selectedIdx]
-          : null;
-      if (myLatLng && targetPt) {{
-        return computeBearingDeg(myLatLng, [targetPt.lat, targetPt.lon]);
+    function getRoadAheadBearingDeg() {{
+      if (!myLatLng || !Array.isArray(directionCoords) || directionCoords.length < 2) {{
+        return null;
       }}
+      let nearestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < directionCoords.length; i++) {{
+        const c = directionCoords[i];
+        const d = distanceMeters(myLatLng[0], myLatLng[1], c[0], c[1]);
+        if (d < bestDist) {{
+          bestDist = d;
+          nearestIdx = i;
+        }}
+      }}
+      for (let j = nearestIdx + 1; j < directionCoords.length; j++) {{
+        const ahead = directionCoords[j];
+        if (distanceMeters(myLatLng[0], myLatLng[1], ahead[0], ahead[1]) >= 8) {{
+          return computeBearingDeg(myLatLng, ahead);
+        }}
+      }}
+      const lastPt = directionCoords[directionCoords.length - 1];
+      if (distanceMeters(myLatLng[0], myLatLng[1], lastPt[0], lastPt[1]) >= 2) {{
+        return computeBearingDeg(myLatLng, lastPt);
+      }}
+      return null;
+    }}
+
+    function getUserArrowAngleDeg() {{
       if (typeof myHeadingDeg === "number" && !Number.isNaN(myHeadingDeg)) {{
         return (myHeadingDeg + 360) % 360;
+      }}
+      const roadBearing = getRoadAheadBearingDeg();
+      if (typeof roadBearing === "number" && !Number.isNaN(roadBearing)) {{
+        return roadBearing;
       }}
       return 0;
     }}
@@ -766,7 +852,7 @@ def _render_map_html(
           icon,
           zIndexOffset: 950
         }})
-          .bindTooltip("ទិសដៅរបស់អ្នក")
+          .bindTooltip("ទិសដៅចលនារបស់អ្នក")
           .addTo(map);
       }}
       const locBtn = document.getElementById("myLocBtn");
@@ -777,11 +863,15 @@ def _render_map_html(
       if (!pos || !pos.coords) return;
       const prevLatLng = myLatLng;
       const nextLatLng = [pos.coords.latitude, pos.coords.longitude];
+      const speedMps = typeof pos.coords.speed === "number" && !Number.isNaN(pos.coords.speed)
+        ? pos.coords.speed
+        : null;
+
       if (typeof pos.coords.heading === "number" && !Number.isNaN(pos.coords.heading)) {{
         myHeadingDeg = pos.coords.heading;
       }} else if (prevLatLng) {{
         const moved = distanceMeters(prevLatLng[0], prevLatLng[1], nextLatLng[0], nextLatLng[1]);
-        if (moved >= 1.5) {{
+        if (moved >= 1.5 || (speedMps !== null && speedMps > 0.5 && moved >= 0.8)) {{
           myHeadingDeg = computeBearingDeg(prevLatLng, nextLatLng);
         }}
       }}
@@ -797,7 +887,7 @@ def _render_map_html(
           applyGeolocationPosition(pos);
         }},
         () => {{}},
-        {{ enableHighAccuracy: true, maximumAge: 1500, timeout: 10000 }}
+        {{ enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 }}
       );
     }}
 
@@ -1011,6 +1101,7 @@ def _render_map_html(
 
     function cancelDirections(silent = false) {{
       showDirectionOnMap = false;
+      directionCoords = null;
       dirRenderSeq++;
       if (directionLine) {{
         map.removeLayer(directionLine);
@@ -1051,7 +1142,6 @@ def _render_map_html(
         return;
       }}
 
-      updateMyMarker();
       statusBox.textContent = "⏳ កំពុងគណនាផ្លូវតាមថ្នល់...";
       statusBox.classList.add("show");
 
@@ -1067,6 +1157,9 @@ def _render_map_html(
       }}
 
       if (currentSeq !== dirRenderSeq || !showDirectionOnMap) return;
+
+      directionCoords = coords;
+      updateMyMarker();
 
       directionLine = L.polyline(coords, {{
         color: "#059669",
@@ -1183,6 +1276,7 @@ def _render_map_html(
     }}
 
     function removePinFromLocalState(targetPt) {{
+      saveDeletedPinSig(getPinSignature(targetPt));
       allPoints = allPoints.filter((item) => item !== targetPt);
       selectedIdx = Math.max(0, Math.min(selectedIdx, allPoints.length - 1));
       if (allPoints.length === 0) {{
@@ -1252,6 +1346,7 @@ def _render_map_html(
       }});
       const data = await resp.json().catch(() => ({{}}));
       if (resp.ok && data.ok) {{
+        setClearedAllActive(true);
         allPoints = [];
         selectedIdx = 0;
         selectedDateFilter = "ALL";
