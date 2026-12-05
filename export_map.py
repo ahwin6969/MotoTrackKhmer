@@ -247,29 +247,48 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     .settings-drawer {{
       display: none;
       background: rgba(255, 255, 255, 0.98);
-      padding: 12px 14px;
+      padding: 10px 12px 12px 12px;
       border-radius: 10px;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.26);
       font-family: "Noto Sans Khmer", sans-serif;
       font-size: 12.5px;
       color: #111827;
-      width: 298px;
-      max-width: 90vw;
+      width: 288px;
+      max-width: 88vw;
       border-top: 3px solid #1e293b;
       margin-top: 6px;
-      max-height: 78vh;
+      max-height: min(54vh, 410px);
       overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      scrollbar-color: #94a3b8 #f1f5f9;
+    }}
+    .settings-drawer::-webkit-scrollbar {{
+      width: 6px;
+    }}
+    .settings-drawer::-webkit-scrollbar-track {{
+      background: #f1f5f9;
+      border-radius: 8px;
+    }}
+    .settings-drawer::-webkit-scrollbar-thumb {{
+      background: #94a3b8;
+      border-radius: 8px;
     }}
     .settings-drawer.open {{
       display: block;
     }}
     .drawer-header {{
+      position: sticky;
+      top: -10px;
+      z-index: 5;
+      background: rgba(255, 255, 255, 0.99);
       display: flex;
       justify-content: space-between;
       align-items: center;
       font-weight: 700;
       margin-bottom: 8px;
-      padding-bottom: 6px;
+      padding: 4px 0 6px 0;
       border-bottom: 1px solid #e2e8f0;
     }}
     .pin-badge {{
@@ -277,42 +296,42 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       color: #075985;
       padding: 2px 8px;
       border-radius: 999px;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 700;
     }}
     .stats-card {{
       background: #f0fdf4;
       border: 1px solid #bbf7d0;
       border-radius: 8px;
-      padding: 7px 9px;
+      padding: 6px 8px;
       margin-bottom: 8px;
-      font-size: 11.8px;
+      font-size: 11.5px;
       color: #14532d;
-      line-height: 1.5;
+      line-height: 1.45;
     }}
     .drawer-row {{
-      margin-bottom: 8px;
+      margin-bottom: 7px;
     }}
     .drawer-row label {{
       display: block;
       font-weight: 700;
-      margin-bottom: 4px;
-      font-size: 12px;
+      margin-bottom: 3px;
+      font-size: 11.8px;
     }}
     .checkbox-row {{
       display: flex;
       align-items: center;
       gap: 6px;
-      font-size: 12px;
+      font-size: 11.8px;
       font-weight: 600;
-      margin-bottom: 6px;
+      margin-bottom: 5px;
       cursor: pointer;
     }}
     .settings-drawer select {{
       width: 100%;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
-      padding: 6px 8px;
+      font-size: 11.8px;
+      padding: 5px 7px;
       border-radius: 6px;
       border: 1px solid #cbd5e1;
       background: #fff;
@@ -321,29 +340,29 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       background: #f8fafc;
       border: 1px solid #e2e8f0;
       border-radius: 6px;
-      padding: 7px 9px;
-      font-size: 12px;
-      line-height: 1.5;
-      margin-bottom: 8px;
+      padding: 6px 8px;
+      font-size: 11.6px;
+      line-height: 1.45;
+      margin-bottom: 7px;
       color: #334155;
     }}
     .dir-box {{
       background: #eff6ff;
       border: 1px solid #bfdbfe;
       border-radius: 8px;
-      padding: 8px 10px;
-      margin-bottom: 8px;
-      font-size: 12px;
+      padding: 7px 8px;
+      margin-bottom: 7px;
+      font-size: 11.6px;
       color: #1e3a8a;
-      line-height: 1.45;
+      line-height: 1.4;
     }}
     .dir-summary {{
       font-weight: 700;
-      margin-bottom: 6px;
+      margin-bottom: 5px;
     }}
     .dir-actions {{
       display: flex;
-      gap: 6px;
+      gap: 5px;
       flex-wrap: wrap;
     }}
     .btn-dir {{
@@ -352,9 +371,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       color: #ffffff;
       border: none;
       border-radius: 6px;
-      padding: 6px 9px;
+      padding: 5px 8px;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
+      font-size: 11.6px;
       font-weight: 700;
       cursor: pointer;
     }}
@@ -370,9 +389,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       color: #ffffff;
       border: none;
       border-radius: 6px;
-      padding: 6px 9px;
+      padding: 5px 8px;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
+      font-size: 11.6px;
       font-weight: 700;
       cursor: pointer;
       text-decoration: none;
@@ -387,9 +406,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       color: #334155;
       border: 1px solid #cbd5e1;
       border-radius: 6px;
-      padding: 6px 8px;
+      padding: 5px 7px;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 11.5px;
+      font-size: 11px;
       cursor: pointer;
     }}
     .btn-clear-dir:hover {{
@@ -397,7 +416,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     }}
     .card-actions {{
       display: flex;
-      gap: 6px;
+      gap: 5px;
       flex-wrap: wrap;
       margin-bottom: 6px;
     }}
@@ -407,9 +426,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       color: #ffffff;
       border: none;
       border-radius: 6px;
-      padding: 6px 10px;
+      padding: 6px 8px;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
+      font-size: 11.6px;
       font-weight: 700;
       cursor: pointer;
     }}
@@ -426,9 +445,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       color: #be123c;
       border: 1px solid #fda4af;
       border-radius: 6px;
-      padding: 6px 10px;
+      padding: 6px 8px;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
+      font-size: 11.6px;
       font-weight: 700;
       cursor: pointer;
     }}
@@ -444,9 +463,9 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       color: #1e293b;
       border: 1px solid #cbd5e1;
       border-radius: 6px;
-      padding: 6px 8px;
+      padding: 6px 7px;
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
+      font-size: 11.6px;
       cursor: pointer;
     }}
     .btn-secondary:hover {{
@@ -456,7 +475,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
       margin-top: 6px;
       font-size: 11px;
       color: #475569;
-      line-height: 1.4;
+      line-height: 1.35;
     }}
     .user-arrow-wrap {{
       width: 44px;
@@ -488,26 +507,26 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     }}
     .legend {{
       background: rgba(255, 255, 255, 0.94);
-      padding: 9px 12px;
+      padding: 8px 10px;
       border-radius: 8px;
       box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
       font-family: "Noto Sans Khmer", sans-serif;
-      font-size: 12px;
-      line-height: 1.55;
+      font-size: 11.5px;
+      line-height: 1.48;
       color: #1f2937;
     }}
     .legend-title {{
       font-weight: 700;
-      margin-bottom: 5px;
+      margin-bottom: 4px;
     }}
     .legend-item {{
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
     }}
     .swatch {{
-      width: 11px;
-      height: 11px;
+      width: 10px;
+      height: 10px;
       border-radius: 50%;
       border: 1px solid #374151;
       display: inline-block;
@@ -855,13 +874,13 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
 
       if (!pinSelect || !pinMeta || !deleteBtn || !countBadge) return;
 
-      countBadge.textContent = `Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin`;
+      countBadge.textContent = `Pin នៅសល់៖ ${{visibleItems.length}}`;
 
       const stats = computeJourneyStats(visibleItems);
       if (statsCard) {{
         statsCard.innerHTML =
-          `📏 <strong>ចម្ងាយសរុប៖</strong> ${{formatDistance(stats.totalKm)}} · ⏱️ <strong>រយៈពេល៖</strong> ${{escapeHtml(stats.spanText)}}<br/>` +
-          `🛑 <strong>ចំណុចឈប់ (≥15នាទី)៖</strong> ${{stats.stopCount}} កន្លែង · 📍 <strong>ចាប់ផ្តើម → ចុងក្រោយ</strong>`;
+          `📏 <strong>ចម្ងាយ៖</strong> ${{formatDistance(stats.totalKm)}} · ⏱️ <strong>រយៈពេល៖</strong> ${{escapeHtml(stats.spanText)}}<br/>` +
+          `🛑 <strong>ឈប់ (≥15នាទី)៖</strong> ${{stats.stopCount}} កន្លែង`;
       }}
 
       if (clearAllBtn) {{
@@ -911,7 +930,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         : "";
 
       pinMeta.innerHTML = `
-        <strong>លំដាប់ Pin៖</strong> #${{currentItem.seqNum}} / ${{currentItem.totalSeq}} (Pin ដែលនៅសល់៖ ${{visibleItems.length}} Pin)${{dbIdLine}}<br/>
+        <strong>លំដាប់ Pin៖</strong> #${{currentItem.seqNum}} / ${{currentItem.totalSeq}} (នៅសល់៖ ${{visibleItems.length}} Pin)${{dbIdLine}}<br/>
         <strong>ម៉ោង:</strong> ${{escapeHtml(pt.timestamp || "N/A")}}<br/>
         <strong>កូអរដោនេ:</strong> ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}${{distText}}
       `;
@@ -1094,6 +1113,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
     topControl.onAdd = function () {{
       const wrapper = L.DomUtil.create("div", "");
       L.DomEvent.disableClickPropagation(wrapper);
+      L.DomEvent.disableScrollPropagation(wrapper);
 
       wrapper.innerHTML = `
         <div class="top-controls">
@@ -1104,7 +1124,7 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
         <div class="settings-drawer" id="settingsDrawer">
           <div class="drawer-header">
             <span>⚙️ កំណត់ Pin</span>
-            <span class="pin-badge" id="pinCountBadge">Pin ដែលនៅសល់៖ 0 Pin</span>
+            <span class="pin-badge" id="pinCountBadge">Pin នៅសល់៖ 0</span>
           </div>
           <div class="stats-card" id="statsCard"></div>
           <div class="drawer-row">
@@ -1141,6 +1161,15 @@ def render_html(points: list[dict[str, Any]], user_id: int | None = None) -> str
           <div class="status-note" id="statusNote"></div>
         </div>
       `;
+
+      const drawerEl = wrapper.querySelector("#settingsDrawer");
+      if (drawerEl) {{
+        ["touchstart", "touchmove", "wheel"].forEach(evtName => {{
+          drawerEl.addEventListener(evtName, (ev) => {{
+            ev.stopPropagation();
+          }}, {{ passive: true }});
+        }});
+      }}
 
       wrapper.querySelector("#myLocBtn").addEventListener("click", (e) => {{
         if (!("geolocation" in navigator)) return;
