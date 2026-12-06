@@ -573,32 +573,60 @@ def _render_map_html(
     crossorigin=""
   ></script>
   <script>
+    const DRAFT_TEMP_BASE = {DRAFT_TEMP_USER_BASE};
+
+    function normalizeUserId(rawUid) {{
+      const num = Number(rawUid || 0);
+      if (!Number.isFinite(num) || num <= 0) return 0;
+      const intVal = Math.trunc(num);
+      if (intVal >= DRAFT_TEMP_BASE) {{
+        return intVal - DRAFT_TEMP_BASE;
+      }}
+      return intVal;
+    }}
+
     function resolveInitialUserId(fallbackUid, pts) {{
-      let uid = 0;
-      if (fallbackUid && fallbackUid > 0) {{
-        uid = Number(fallbackUid);
-      }} else if (Array.isArray(pts) && pts.length > 0 && pts[0].user_id) {{
-        uid = Number(pts[0].user_id);
-      }} else {{
-        const q = new URLSearchParams(window.location.search).get("user_id");
-        if (q && /^\d+$/.test(q)) {{
-          uid = parseInt(q, 10);
-        }} else {{
-          const m = window.location.pathname.match(/(?:map_(?:preview_|admin_)?|\/map\/)(\d+)(?:\.html)?$/);
-          if (m) uid = parseInt(m[1], 10);
+      const q = new URLSearchParams(window.location.search).get("user_id");
+      if (q && /^\d+$/.test(q.trim())) {{
+        const parsedQueryUid = normalizeUserId(parseInt(q.trim(), 10));
+        if (parsedQueryUid > 0) return parsedQueryUid;
+      }}
+
+      const m = window.location.pathname.match(/(?:map_(?:preview_|admin_)?|\/map\/)(\d+)(?:\.html)?$/);
+      if (m) {{
+        const parsedPathUid = normalizeUserId(parseInt(m[1], 10));
+        if (parsedPathUid > 0) return parsedPathUid;
+      }}
+
+      const normalizedFallback = normalizeUserId(fallbackUid);
+      if (normalizedFallback > 0) {{
+        return normalizedFallback;
+      }}
+
+      if (Array.isArray(pts) && pts.length > 0) {{
+        for (const item of pts) {{
+          const itemUid = normalizeUserId(item && item.user_id);
+          if (itemUid > 0) return itemUid;
         }}
       }}
-      if (uid >= {DRAFT_TEMP_USER_BASE}) {{
-        uid = uid - {DRAFT_TEMP_USER_BASE};
-      }}
-      return uid;
+
+      return 0;
+    }}
+
+    function resolveApiToken(injectedToken) {{
+      const params = new URLSearchParams(window.location.search);
+      const queryToken = String(
+        params.get("token") || params.get("map_token") || params.get("api_token") || ""
+      ).trim();
+      if (queryToken) return queryToken;
+      return String(injectedToken || "").trim();
     }}
 
     const INITIAL_POINTS = {points_json};
     const TARGET_USER_ID = resolveInitialUserId({int(effective_target_uid)}, INITIAL_POINTS);
     const MAP_MODE = "{map_mode}";
     const CAN_EDIT_NOTE = {"true" if can_edit_note else "false"};
-    const API_TOKEN = new URLSearchParams(window.location.search).get("token") || {json.dumps(api_token)};
+    const API_TOKEN = resolveApiToken({json.dumps(api_token)});
 
     let allPoints = Array.isArray(INITIAL_POINTS) ? INITIAL_POINTS.slice() : [];
     let selectedDateFilter = "ALL";
@@ -640,7 +668,7 @@ def _render_map_html(
       el.textContent = msg;
       el.classList.add("show");
       clearTimeout(window.__toastTimer);
-      window.__toastTimer = setTimeout(() => el.classList.remove("show"), 3000);
+      window.__toastTimer = setTimeout(() => el.classList.remove("show"), 3200);
     }}
 
     function escapeHtml(val) {{
@@ -1276,6 +1304,23 @@ def _render_map_html(
       showToast("បានទាញយក JSON");
     }}
 
+    function buildAuthHeaders() {{
+      const headers = {{ "Content-Type": "application/json" }};
+      if (API_TOKEN) {{
+        headers["X-Map-Token"] = API_TOKEN;
+        headers["Authorization"] = `Bearer ${{API_TOKEN}}`;
+      }}
+      return headers;
+    }}
+
+    function resolveTargetUserIdForPin(pt) {{
+      const fromTarget = normalizeUserId(TARGET_USER_ID);
+      if (fromTarget > 0) return fromTarget;
+      const fromPin = normalizeUserId(pt && pt.user_id);
+      if (fromPin > 0) return fromPin;
+      return 0;
+    }}
+
     async function saveSelectedPinNote() {{
       if (!CAN_EDIT_NOTE) {{
         showToast("សម្រាប់ Admin ប៉ុណ្ណោះ");
@@ -1286,23 +1331,27 @@ def _render_map_html(
       const pt = points[selectedIdx];
       const inp = document.getElementById("editNoteInput");
       const nextNote = inp ? inp.value.trim() : "";
+      const uidToSend = resolveTargetUserIdForPin(pt);
+
+      if (!API_TOKEN) {{
+        showToast("បាត់ Map Token — សូមបើក Link ផែនទីថ្មីពី Bot");
+        return;
+      }}
 
       try {{
         const resp = await fetch("/api/update-pin-note", {{
           method: "POST",
-          headers: {{
-            "Content-Type": "application/json",
-            "X-Map-Token": API_TOKEN
-          }},
+          headers: buildAuthHeaders(),
           body: JSON.stringify({{
-            user_id: TARGET_USER_ID,
+            user_id: uidToSend,
             pin_id: pt.id,
             note: nextNote,
-            token: API_TOKEN
+            token: API_TOKEN,
+            map_token: API_TOKEN
           }})
         }});
         const data = await resp.json().catch(() => ({{}}));
-        if (resp.ok && data.ok) {{
+        if (resp.ok && (data.ok !== false)) {{
           pt.note = data.note ?? nextNote;
           renderMap(false, true);
           showToast(data.message || "បានរក្សា Note");
@@ -1327,20 +1376,24 @@ def _render_map_html(
       const points = getFilteredPoints();
       if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) return;
       const pt = points[selectedIdx];
-      let uidToSend = TARGET_USER_ID || pt.user_id || 0;
-      if (uidToSend >= {DRAFT_TEMP_USER_BASE}) {{
-        uidToSend = uidToSend - {DRAFT_TEMP_USER_BASE};
+      const uidToSend = resolveTargetUserIdForPin(pt);
+
+      if (!uidToSend) {{
+        showToast("មិនស្គាល់ User ID របស់ Pin ទេ");
+        return;
       }}
+      if (!API_TOKEN) {{
+        showToast("បាត់ Map Token — សូមបើក Link ផែនទីថ្មីពី Bot");
+        return;
+      }}
+
       const btn = document.getElementById("btnDeletePin");
       if (btn) btn.disabled = true;
 
       try {{
         const resp = await fetch("/api/delete-pin", {{
           method: "POST",
-          headers: {{
-            "Content-Type": "application/json",
-            "X-Map-Token": API_TOKEN
-          }},
+          headers: buildAuthHeaders(),
           body: JSON.stringify({{
             user_id: uidToSend,
             mode: MAP_MODE,
@@ -1351,13 +1404,14 @@ def _render_map_html(
             latitude: pt.lat,
             longitude: pt.lon,
             timestamp: pt.timestamp,
-            token: API_TOKEN
+            token: API_TOKEN,
+            map_token: API_TOKEN
           }})
         }});
         const data = await resp.json().catch(() => ({{}}));
         const msgText = String(data.message || data.error || "");
 
-        if (resp.ok && data.ok) {{
+        if (resp.ok && (data.ok !== false)) {{
           removePinFromLocalState(pt);
           showToast(data.message || "បានលុប Pin");
         }} else {{
@@ -1373,32 +1427,41 @@ def _render_map_html(
     async function clearAllPins() {{
       if (allPoints.length === 0) return;
       if (!window.confirm("តើអ្នកចង់លុប Pin ទាំងអស់របស់ User (ពី DB) មែនទេ?")) return;
-      let uidToSend = TARGET_USER_ID || (allPoints[0] && allPoints[0].user_id) || 0;
-      if (uidToSend >= {DRAFT_TEMP_USER_BASE}) {{
-        uidToSend = uidToSend - {DRAFT_TEMP_USER_BASE};
+      const uidToSend = resolveTargetUserIdForPin(allPoints[0]);
+
+      if (!uidToSend) {{
+        showToast("មិនស្គាល់ User ID សម្រាប់លុប Pin ទេ");
+        return;
       }}
-      const resp = await fetch("/api/clear-pins", {{
-        method: "POST",
-        headers: {{
-          "Content-Type": "application/json",
-          "X-Map-Token": API_TOKEN
-        }},
-        body: JSON.stringify({{
-          user_id: uidToSend,
-          mode: MAP_MODE,
-          token: API_TOKEN
-        }})
-      }});
-      const data = await resp.json().catch(() => ({{}}));
-      if (resp.ok && data.ok) {{
-        allPoints = [];
-        selectedIdx = 0;
-        selectedDateFilter = "ALL";
-        cancelDirections(true);
-        renderMap(false, false);
-        showToast(data.message || "បានលុប Pin ទាំងអស់");
-      }} else {{
-        showToast(data.error || data.message || "មិនអាចលុប Pin ទាំងអស់បានទេ");
+      if (!API_TOKEN) {{
+        showToast("បាត់ Map Token — សូមបើក Link ផែនទីថ្មីពី Bot");
+        return;
+      }}
+
+      try {{
+        const resp = await fetch("/api/clear-pins", {{
+          method: "POST",
+          headers: buildAuthHeaders(),
+          body: JSON.stringify({{
+            user_id: uidToSend,
+            mode: MAP_MODE,
+            token: API_TOKEN,
+            map_token: API_TOKEN
+          }})
+        }});
+        const data = await resp.json().catch(() => ({{}}));
+        if (resp.ok && (data.ok !== false)) {{
+          allPoints = [];
+          selectedIdx = 0;
+          selectedDateFilter = "ALL";
+          cancelDirections(true);
+          renderMap(false, false);
+          showToast(data.message || "បានលុប Pin ទាំងអស់");
+        }} else {{
+          showToast(data.error || data.message || "មិនអាចលុប Pin ទាំងអស់បានទេ");
+        }}
+      }} catch (_) {{
+        showToast("មានបញ្ហាបណ្ដាញពេលលុប Pin ទាំងអស់");
       }}
     }}
 
