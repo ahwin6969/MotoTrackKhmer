@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 from math import atan2, cos, radians, sin, sqrt
 import os
@@ -105,6 +106,7 @@ _bot_loop: asyncio.AbstractEventLoop | None = None
 
 _pending_other_note: dict[int, int] = {}
 _pending_approve_days: dict[int, dict[str, int]] = {}
+_pending_broadcast: dict[int, str] = {}
 
 MAP_FILE_PATTERN = re.compile(r"^map_\d+\.html$")
 PREVIEW_MAP_PATTERN = re.compile(r"^map_preview_\d+\.html$")
@@ -164,23 +166,54 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         conn.close()
 
 
-def get_all_registered_user_ids(only_active: bool = False) -> list[int]:
-    """ទាញយកបញ្ជី User IDs ទាំងអស់ចេញពីតារាង subscriptions។"""
+def get_all_broadcast_user_ids(only_active: bool = False) -> list[int]:
+    """ទាញយកបញ្ជី User IDs ទាំងអស់ពី subscriptions និង locations (កាត់ Pool/Draft ចេញ)។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
+        user_ids: set[int] = set()
+
         if only_active:
             cursor.execute(
-                "SELECT user_id FROM subscriptions WHERE is_active = 1 AND user_id < ?",
-                (DRAFT_TEMP_USER_BASE,),
+                """
+                SELECT user_id FROM subscriptions
+                WHERE is_active = 1
+                  AND user_id > 0
+                  AND user_id NOT IN (?, ?)
+                  AND user_id < ?
+                """,
+                (PREMIUM_POOL_USER_ID, SUPER_POOL_USER_ID, DRAFT_TEMP_USER_BASE),
             )
         else:
             cursor.execute(
-                "SELECT user_id FROM subscriptions WHERE user_id < ?",
-                (DRAFT_TEMP_USER_BASE,),
+                """
+                SELECT user_id FROM subscriptions
+                WHERE user_id > 0
+                  AND user_id NOT IN (?, ?)
+                  AND user_id < ?
+                """,
+                (PREMIUM_POOL_USER_ID, SUPER_POOL_USER_ID, DRAFT_TEMP_USER_BASE),
             )
-        rows = cursor.fetchall()
-        return [int(r[0]) for r in rows if r[0] and int(r[0]) > 0]
+        for row in cursor.fetchall():
+            if row[0] is not None:
+                user_ids.add(int(row[0]))
+
+        if not only_active:
+            cursor.execute(
+                """
+                SELECT DISTINCT user_id FROM locations
+                WHERE user_id > 0
+                  AND user_id NOT IN (?, ?)
+                  AND user_id < ?
+                """,
+                (PREMIUM_POOL_USER_ID, SUPER_POOL_USER_ID, DRAFT_TEMP_USER_BASE),
+            )
+            for row in cursor.fetchall():
+                if row[0] is not None:
+                    user_ids.add(int(row[0]))
+
+        user_ids.discard(ADMIN_USER_ID)
+        return sorted(user_ids)
     finally:
         conn.close()
 
@@ -2080,46 +2113,127 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
 
 
+def _extract_broadcast_body(update: Update) -> str:
+    """ស្រង់សារពេញលេញបន្ទាប់ពី /broadcast ឬ /announce (រក្សាបន្ទាត់ថ្មីទាំងអស់)។"""
+    if not update.message:
+        return ""
+    raw_text = update.message.text or update.message.caption or ""
+    match = re.match(r"^/(?:broadcast|announce)(?:@\w+)?\s*([\s\S]*)$", raw_text, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return ""
+
+
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ command សម្រាប់ Admin ផ្ញើសារជូនដំណឹងទៅកាន់ Users ទាំងអស់ (/broadcast <សារដំណឹង>) """
+    """រៀបចំសារដំណឹង ហើយបង្ហាញប៊ូតុងឱ្យ Admin ចុចផ្ញើទៅកាន់ Users ទាំងអស់។"""
     if not update.message or not update.effective_user:
         return
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
-    if not context.args:
+    body_text = _extract_broadcast_body(update)
+    if not body_text:
         await update.message.reply_text(
-            "📢 <b>របៀបប្រើ Command ផ្ញើសារដំណឹង៖</b>\n"
-            "<code>/broadcast សាររបស់អ្នក...</code>\n\n"
+            "📢 <b>របៀបផ្ញើសារជូនដំណឹងទៅកាន់ Users ទាំងអស់៖</b>\n"
+            "វាយ <code>/broadcast</code> រួចវាយសាររបស់អ្នក (អាចចុះបន្ទាត់បាន)៖\n\n"
             "<u>ឧទាហរណ៍៖</u>\n"
-            "<code>/broadcast 📢 ជូនដំណឹង៖ ប្រព័ន្ធ MotoTrackKhmer នឹងធ្វើការ Update មុខងារថ្មីនៅម៉ោង 12:00 ថ្ងៃនេះ។</code>",
+            "<code>/broadcast ជូនដំណឹង៖ ប្រព័ន្ធនឹងធ្វើការ Update នៅម៉ោង 12:00 ថ្ងៃនេះ។</code>",
             parse_mode="HTML",
             protect_content=True,
         )
         return
 
-    broadcast_text = " ".join(context.args).strip()
-    user_ids = get_all_registered_user_ids(only_active=False)
-
+    user_ids = get_all_broadcast_user_ids(only_active=False)
     if not user_ids:
-        await update.message.reply_text("⚠️ មិនទាន់មាន User ណាម្នាក់ក្នុងប្រព័ន្ធដើម្បីផ្ញើសារដំណឹងទេ។")
+        await update.message.reply_text(
+            "⚠️ មិនទាន់មាន User ណាម្នាក់ក្នុង Database ដើម្បីផ្ញើសារដំណឹងទេ។",
+            protect_content=True,
+        )
         return
 
-    msg_status = await update.message.reply_text(
-        f"⏳ កំពុងផ្ញើសារដំណឹងទៅកាន់ User ទាំងអស់ (សរុប៖ {len(user_ids)} នាក់)...",
+    _pending_broadcast[ADMIN_USER_ID] = body_text
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"✅ ចុចផ្ញើទៅ Users ទាំងអស់ ({len(user_ids)} នាក់)",
+                    callback_data="bcast:send_all",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "🟢 ផ្ញើតែ User Active",
+                    callback_data="bcast:send_active",
+                ),
+                InlineKeyboardButton(
+                    "❌ បោះបង់",
+                    callback_data="bcast:cancel",
+                ),
+            ],
+        ]
+    )
+
+    safe_preview = html.escape(body_text)
+    await update.message.reply_text(
+        f"📝 <b>ពិនិត្យសារមុនពេលផ្ញើទៅ Users</b>\n"
+        f"• ចំនួន User សរុបក្នុងបញ្ជី៖ <b>{len(user_ids)} នាក់</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"{safe_preview}\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"សូមចុចប៊ូតុងខាងក្រោមដើម្បីផ្ញើ៖",
+        parse_mode="HTML",
+        reply_markup=keyboard,
         protect_content=True,
     )
 
-    success_count = 0
-    fail_count = 0
 
+async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ដំណើរការផ្ញើសារជូនដំណឹងពិតប្រាកដពេល Admin ចុចប៊ូតុង។"""
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+
+    if query.from_user.id != ADMIN_USER_ID:
+        await query.answer("សម្រាប់ Admin ប៉ុណ្ណោះ", show_alert=True)
+        return
+
+    action = query.data.split(":", 1)[1] if ":" in query.data else ""
+
+    if action == "cancel":
+        _pending_broadcast.pop(ADMIN_USER_ID, None)
+        await query.answer("បានបោះបង់ការផ្ញើ", show_alert=False)
+        if query.message:
+            await query.message.edit_text("❌ បានបោះបង់ការផ្ញើសារជូនដំណឹង។")
+        return
+
+    body_text = _pending_broadcast.get(ADMIN_USER_ID)
+    if not body_text:
+        await query.answer("ផុតកំណត់សាររង់ចាំ។ សូមវាយ /broadcast ម្តងទៀត។", show_alert=True)
+        return
+
+    only_active = action == "send_active"
+    user_ids = get_all_broadcast_user_ids(only_active=only_active)
+    _pending_broadcast.pop(ADMIN_USER_ID, None)
+
+    await query.answer("កំពុងចាប់ផ្តើមផ្ញើសារ...", show_alert=False)
+    if query.message:
+        await query.message.edit_text(
+            f"⏳ កំពុងផ្ញើសារជូនដំណឹងទៅកាន់ User ចំនួន <b>{len(user_ids)} នាក់</b>...",
+            parse_mode="HTML",
+        )
+
+    safe_body = html.escape(body_text)
     announcement_message = (
         f"📢 <b>សេចក្តីជូនដំណឹង (MotoTrackKhmer)</b>\n"
         f"━━━━━━━━━━━━━━━━━━━\n\n"
-        f"{broadcast_text}\n\n"
+        f"{safe_body}\n\n"
         f"━━━━━━━━━━━━━━━━━━━\n"
-        f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}"
+        f"📞 ទាក់ទង Admin៖ {html.escape(ADMIN_USERNAME)}"
     )
+
+    success_count = 0
+    failed_ids: list[str] = []
 
     for uid in user_ids:
         try:
@@ -2130,18 +2244,25 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 protect_content=True,
             )
             success_count += 1
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.06)
         except Exception as exc:
-            logger.warning("Failed to broadcast message to user %s: %s", uid, exc)
-            fail_count += 1
+            logger.warning("Broadcast failed for user_id=%s: %s", uid, exc)
+            failed_ids.append(str(uid))
 
-    await msg_status.edit_text(
-        f"📢✅ <b>បានផ្ញើសារដំណឹងរួចរាល់!</b>\n"
-        f"• ផ្ញើបានជោគជ័យ៖ <b>{success_count} នាក់</b>\n"
-        f"• បរាជ័យ (Block Bot/គ្មាន Account)៖ <b>{fail_count} នាក់</b>\n"
-        f"• សរុប៖ <b>{len(user_ids)} នាក់</b>",
-        parse_mode="HTML",
+    failed_summary = ""
+    if failed_ids:
+        shown_failed = ", ".join(failed_ids[:10])
+        extra = f" (+{len(failed_ids) - 10} ទៀត)" if len(failed_ids) > 10 else ""
+        failed_summary = f"\n• ID ដែលផ្ញើមិនចូល (Block/មិនទាន់ Chat Bot)៖ <code>{shown_failed}{extra}</code>"
+
+    result_text = (
+        f"📢✅ <b>បានផ្ញើសារជូនដំណឹងរួចរាល់!</b>\n"
+        f"• ផ្ញើបានជោគជ័យ៖ <b>{success_count} / {len(user_ids)} នាក់</b>\n"
+        f"• បរាជ័យ៖ <b>{len(failed_ids)} នាក់</b>{failed_summary}"
     )
+
+    if query.message:
+        await query.message.edit_text(result_text, parse_mode="HTML")
 
 
 async def collect_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2771,6 +2892,7 @@ def main() -> None:
     application.add_handler(CommandHandler("backup", backup_command))
     application.add_handler(CallbackQueryHandler(note_callback_handler, pattern=r"^note:"))
     application.add_handler(CallbackQueryHandler(admin_callback_handler, pattern=r"^adm:"))
+    application.add_handler(CallbackQueryHandler(broadcast_callback_handler, pattern=r"^bcast:"))
     application.add_handler(MessageHandler(filters.LOCATION, handle_location))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_note_handler))
 
