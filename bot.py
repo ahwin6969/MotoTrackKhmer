@@ -332,8 +332,8 @@ def delete_draft_pin_from_db(
                         WHERE id = (
                             SELECT id FROM seed_drafts
                             WHERE target_user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                               AND timestamp = ?
                             ORDER BY id DESC
                             LIMIT 1
@@ -350,8 +350,8 @@ def delete_draft_pin_from_db(
                         WHERE id = (
                             SELECT id FROM seed_drafts
                             WHERE target_user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                             ORDER BY id DESC
                             LIMIT 1
                         )
@@ -479,8 +479,8 @@ def delete_single_pin_from_db(
                         WHERE id = (
                             SELECT id FROM locations
                             WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                               AND timestamp = ?
                             ORDER BY id DESC
                             LIMIT 1
@@ -497,8 +497,8 @@ def delete_single_pin_from_db(
                         WHERE id = (
                             SELECT id FROM locations
                             WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                             ORDER BY id DESC
                             LIMIT 1
                         )
@@ -513,6 +513,18 @@ def delete_single_pin_from_db(
                 (user_id,),
             )
             remaining_pins = int(cursor.fetchone()[0])
+
+            if deleted == 0:
+                logger.warning(
+                    "delete_single_pin_from_db matched 0 rows: user_id=%s pin_id=%s lat=%s lon=%s ts=%s (remaining=%s)",
+                    user_id,
+                    pin_id,
+                    lat,
+                    lon,
+                    timestamp_str,
+                    remaining_pins,
+                )
+
             return deleted > 0, remaining_pins
         finally:
             conn.close()
@@ -924,7 +936,6 @@ def api_delete_pin():
         rebuild_user_map_sync(target_user_id)
         map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
 
-        # 🔔 ផ្ញើសារជូនដំណឹងទៅ User ក្នុង Telegram ភ្លាមៗពេលមានការលុប Pin តាម Web Map
         msg_user = (
             f"🗑️ <b>បានលុប 1 Pin ចេញពីផែនទីតាម Web Map រួចរាល់!</b>\n"
             f"📍 Pin ដែលនៅសល់បច្ចុប្បន្ន៖ <b>{remaining_pins} Pin</b>\n"
@@ -976,7 +987,6 @@ def api_clear_pins():
     rebuild_user_map_sync(target_user_id)
     map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
 
-    # 🔔 ផ្ញើសារជូនដំណឹងទៅ User ក្នុង Telegram ភ្លាមៗពេលមានការលុប Pin ទាំងអស់តាម Web Map
     msg_user = (
         f"🗑️ <b>បានលុប Pin ទាំងអស់ ({deleted_count} Pin) តាម Web Map រួចរាល់!</b>\n"
         f"📍 Pin ដែលនៅសល់៖ <b>0 Pin</b>\n"
