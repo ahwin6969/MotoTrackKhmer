@@ -143,11 +143,6 @@ def verify_map_request_auth(
     target_user_id: int,
     token: str | None,
 ) -> tuple[bool, bool]:
-    """
-    ត្រឡប់ (authorized, is_admin):
-    - authorized=True, is_admin=True: ជា Admin (អាចលុប និងកែតម្រូវបានគ្រប់ User ទាំងអស់)
-    - authorized=True, is_admin=False: ជា User ម្ចាស់ Map ផ្ទាល់ខ្លួន (អាចលុបបានតែ Map រៀងខ្លួន)
-    """
     clean_tok = str(token or "").strip()
     if not clean_tok:
         return False, False
@@ -161,6 +156,13 @@ def verify_map_request_auth(
         return True, False
 
     return False, False
+
+
+def build_user_map_url(user_id: int, cache_bust: bool = True) -> str:
+    url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
+    if cache_bust:
+        url = f"{url}?v={int(kh_now().timestamp())}"
+    return url
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -185,7 +187,6 @@ def build_fare_note_keyboard(location_id: int) -> InlineKeyboardMarkup:
 
 
 def get_valid_map_locations(user_id: int) -> list[tuple[int, float, float, str, str]]:
-    """ទាញ Pin ដែលត្រឹមត្រូវសម្រាប់បង្ហាញលើ Map របស់ user_id (រាប់ចំនួនឱ្យត្រូវតាម Map ពិត)។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -237,6 +238,34 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         return 0, None, None
     last_pt = valid_points[-1]
     return count, last_pt[1], last_pt[2]
+
+
+def get_all_map_user_ids() -> list[int]:
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        user_ids: set[int] = set()
+        for sql in (
+            """
+            SELECT user_id FROM subscriptions
+            WHERE user_id > 0
+              AND user_id NOT IN (?, ?)
+              AND user_id < ?
+            """,
+            """
+            SELECT DISTINCT user_id FROM locations
+            WHERE user_id > 0
+              AND user_id NOT IN (?, ?)
+              AND user_id < ?
+            """,
+        ):
+            cursor.execute(sql, (PREMIUM_POOL_USER_ID, SUPER_POOL_USER_ID, DRAFT_TEMP_USER_BASE))
+            for row in cursor.fetchall():
+                if row[0] is not None:
+                    user_ids.add(int(row[0]))
+        return sorted(user_ids)
+    finally:
+        conn.close()
 
 
 def get_all_broadcast_user_ids(only_active: bool = False) -> list[int]:
@@ -1623,7 +1652,7 @@ def format_remaining_time(paid_until: datetime, now: datetime) -> str:
 
 def get_admin_edit_map_url(target_user_id: int) -> str:
     admin_tok = generate_map_token(ADMIN_USER_ID, role="admin")
-    return f"{MAP_BASE_URL}/maps/map_admin_{target_user_id}.html?token={admin_tok}"
+    return f"{MAP_BASE_URL}/maps/map_admin_{target_user_id}.html?token={admin_tok}&v={int(kh_now().timestamp())}"
 
 
 def build_admin_user_keyboard(target_user_id: int, is_active: bool) -> InlineKeyboardMarkup:
@@ -1710,7 +1739,7 @@ async def _send_approved_notification_to_user(
     rem, _, _ = get_user_location_stats(target_user_id)
     map_line = ""
     if rem > 0:
-        map_line = f"\n🗺️ ផែនទីរបស់អ្នក៖ {MAP_BASE_URL}/maps/map_{target_user_id}.html"
+        map_line = f"\n🗺️ ផែនទីរបស់អ្នក៖ {build_user_map_url(target_user_id)}"
 
     try:
         await context.bot.send_message(
@@ -1906,7 +1935,9 @@ async def note_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     _pending_other_note.pop(user_id, None)
-    updated = update_pin_note_in_db(location_id, user_id, fare_option, allow_any_user=(user_id == ADMIN_USER_ID))
+    updated = update_pin_note_in_db(
+        location_id, user_id, fare_option, allow_any_user=(user_id == ADMIN_USER_ID)
+    )
     if not updated:
         await query.answer("រកមិនឃើញ Pin នេះទេ", show_alert=True)
         return
@@ -1915,7 +1946,7 @@ async def note_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     await query.answer(f"បានរក្សា Note: {fare_option}", show_alert=False)
 
     if query.message:
-        map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
+        map_url = build_user_map_url(user_id)
         await query.message.edit_text(
             f"✅ បានរក្សា Note របស់ Pin នេះ៖ <b>{fare_option}</b>\n"
             f"🗺️ មើលផែនទី៖ {map_url}",
@@ -1962,7 +1993,9 @@ async def text_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     _pending_other_note.pop(user_id, None)
-    updated = update_pin_note_in_db(location_id, user_id, text, allow_any_user=(user_id == ADMIN_USER_ID))
+    updated = update_pin_note_in_db(
+        location_id, user_id, text, allow_any_user=(user_id == ADMIN_USER_ID)
+    )
     if not updated:
         await update.message.reply_text(
             "⚠️ រកមិនឃើញ Pin ដើម្បីរក្សា Note ទេ។ សូមផ្ញើទីតាំងម្តងទៀត។",
@@ -1970,7 +2003,7 @@ async def text_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     await rebuild_user_map(user_id)
-    map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
+    map_url = build_user_map_url(user_id)
     await update.message.reply_text(
         f"✅ បានរក្សា Note ចូល Pin រួចរាល់៖ {text}\n"
         f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
@@ -2060,7 +2093,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             prepare_seed_draft, target_user_id, DEFAULT_SEED_PINS, PREMIUM_POOL_USER_ID
         )
         await rebuild_preview_map(target_user_id)
-        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html"
+        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html?v={int(now.timestamp())}"
         await query.answer(f"បានរៀបចំ {draft_cnt} Pin ក្នុង Preview", show_alert=False)
         await query.message.reply_text(
             f"🔍 <b>ផែនទីពិនិត្យ Premium Draft (≤5,000៛)</b>\n"
@@ -2076,7 +2109,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             prepare_seed_draft, target_user_id, SUPER_SEED_PINS, SUPER_POOL_USER_ID
         )
         await rebuild_preview_map(target_user_id)
-        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html"
+        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html?v={int(now.timestamp())}"
         await query.answer(f"បានរៀបចំ {draft_cnt} Super Pin ក្នុង Preview", show_alert=False)
         await query.message.reply_text(
             f"🔍⭐ <b>ផែនទីពិនិត្យ Super Premium Draft (≥4,000៛)</b>\n"
@@ -2092,7 +2125,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         added = await asyncio.to_thread(confirm_and_append_draft_to_user, target_user_id)
         await rebuild_user_map(target_user_id)
         rem, _, _ = get_user_location_stats(target_user_id)
-        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+        map_url = build_user_map_url(target_user_id)
         admin_edit_url = get_admin_edit_map_url(target_user_id)
 
         user_notified = False
@@ -2139,7 +2172,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
         await rebuild_user_map(target_user_id)
         rem, _, _ = get_user_location_stats(target_user_id)
-        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+        map_url = build_user_map_url(target_user_id)
         admin_edit_url = get_admin_edit_map_url(target_user_id)
 
         user_notified = False
@@ -2184,7 +2217,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
         await rebuild_user_map(target_user_id)
         rem, _, _ = get_user_location_stats(target_user_id)
-        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+        map_url = build_user_map_url(target_user_id)
         admin_edit_url = get_admin_edit_map_url(target_user_id)
 
         user_notified = False
@@ -2232,7 +2265,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             PREMIUM_POOL_USER_ID,
         )
         await rebuild_user_map(PREMIUM_POOL_USER_ID)
-        pool_url = f"{MAP_BASE_URL}/maps/map_{PREMIUM_POOL_USER_ID}.html"
+        pool_url = build_user_map_url(PREMIUM_POOL_USER_ID)
         await query.answer(f"បាន Collect {saved_count} Pin (≤5,000៛)", show_alert=False)
         await query.message.reply_text(
             f"📦 <b>Collect Premium Pool (≤5,000៛) រួចរាល់</b>\n"
@@ -2252,7 +2285,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             SUPER_POOL_USER_ID,
         )
         await rebuild_user_map(SUPER_POOL_USER_ID)
-        pool_url = f"{MAP_BASE_URL}/maps/map_{SUPER_POOL_USER_ID}.html"
+        pool_url = build_user_map_url(SUPER_POOL_USER_ID)
         await query.answer(f"បាន Collect {saved_count} Super Pin (≥4,000៛)", show_alert=False)
         await query.message.reply_text(
             f"📦⭐ <b>Collect Super Pool (≥4,000៛) រួចរាល់</b>\n"
@@ -2285,7 +2318,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         await query.answer("បាន Rebuild Map", show_alert=False)
         await query.message.reply_text(
             f"🗺️ បានបង្កើត Map ថ្មីឱ្យ ID <code>{target_user_id}</code> (Pin ក្នុង Map៖ <b>{rem} Pin</b>)\n"
-            f"• ផែនទី User៖ {MAP_BASE_URL}/maps/map_{target_user_id}.html\n"
+            f"• ផែនទី User៖ {build_user_map_url(target_user_id)}\n"
             f"• ផែនទី Admin (កែ/លុបបានសេរី)៖ {admin_edit_url}",
             parse_mode="HTML",
         )
@@ -2516,7 +2549,6 @@ async def send_to_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def admin_map_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """បង្កើត និងផ្ញើ link Map សម្រាប់ Admin កែតម្រូវ Note និងលុប Pin របស់ User ណាម្នាក់បានសេរី។"""
     if not update.message or not update.effective_user:
         return
     if update.effective_user.id != ADMIN_USER_ID:
@@ -2542,6 +2574,38 @@ async def admin_map_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"• Link សម្រាប់ Admin កែ Note និងលុប Pin បានសេរី៖\n{admin_edit_url}",
         parse_mode="HTML",
     )
+
+
+async def rebuild_all_maps_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    user_ids = get_all_map_user_ids()
+    if not user_ids:
+        await update.message.reply_text("⚠️ មិនទាន់មាន User ណាម្នាក់ដើម្បី Rebuild Map ទេ។")
+        return
+
+    status_msg = await update.message.reply_text(
+        f"⏳ កំពុង Rebuild Map និងបញ្ចូល Token ឱ្យ User ចំនួន <b>{len(user_ids)} នាក់</b>...",
+        parse_mode="HTML",
+    )
+
+    rebuilt = 0
+    for uid in user_ids:
+        await rebuild_user_map(uid)
+        rebuilt += 1
+
+    done_text = (
+        f"✅ <b>Rebuild Map ឱ្យ Users ទាំងអស់រួចរាល់!</b>\n"
+        f"• បាន Update Token ចំនួន៖ <b>{rebuilt} / {len(user_ids)} នាក់</b>\n"
+        f"• ឥឡូវ Users អាចបើក Map ហើយលុប Pin របស់ពួកគេបានភ្លាមៗ។"
+    )
+    try:
+        await status_msg.edit_text(done_text, parse_mode="HTML")
+    except Exception:
+        await update.message.reply_text(done_text, parse_mode="HTML")
 
 
 async def collect_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2589,7 +2653,7 @@ async def collect_pins_command(update: Update, context: ContextTypes.DEFAULT_TYP
         target_pool_id,
     )
     await rebuild_user_map(target_pool_id)
-    pool_url = f"{MAP_BASE_URL}/maps/map_{target_pool_id}.html"
+    pool_url = build_user_map_url(target_pool_id)
 
     if min_fare is not None and max_fare is not None:
         fare_filter_text = f"{min_fare:,}៛ – {max_fare:,}៛"
@@ -2650,7 +2714,7 @@ async def seed_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     added = await asyncio.to_thread(seed_pool_pins_to_user, target_user_id, pin_limit, pool_id)
     await rebuild_user_map(target_user_id)
     remaining_pins, _, _ = get_user_location_stats(target_user_id)
-    map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+    map_url = build_user_map_url(target_user_id)
     pack_name = "Super Premium (≥4,000៛)" if use_super else "Premium ធម្មតា"
 
     await update.message.reply_text(
@@ -2778,7 +2842,7 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     map_line = ""
     if remaining_pins > 0 and last_lat is not None and last_lon is not None:
-        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+        map_url = build_user_map_url(target_user_id)
         admin_edit_url = get_admin_edit_map_url(target_user_id)
         map_line = f"\n• ផែនទី User៖ {map_url}\n• ផែនទី Admin (កែ/លុបបានសេរី)៖ {admin_edit_url}"
 
@@ -2830,7 +2894,7 @@ async def clear_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     remaining_pins, _, _ = get_user_location_stats(target_user_id)
     await rebuild_user_map(target_user_id)
 
-    map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+    map_url = build_user_map_url(target_user_id)
     await update.message.reply_text(
         f"🗑️ បានលុប Pin ចំនួន {deleted_count} Pin រួចរាល់ (សម្រាប់ ID {target_user_id})។\n"
         f"📍 Pin ដែលនៅសល់ក្នុង Map បច្ចុប្បន្ន៖ {remaining_pins} Pin\n"
@@ -2951,7 +3015,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     map_line = ""
     if remaining_pins > 0 and last_lat is not None and last_lon is not None:
-        map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
+        map_url = build_user_map_url(user_id)
         map_line = f"\n🗺️ ផែនទីចុងក្រោយ៖ {map_url}"
 
     header = (
@@ -3087,7 +3151,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     location_id, remaining_pins = save_location_keep_history(user_id, lat, lon, now_str, note="")
     await rebuild_user_map(user_id)
 
-    map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
+    map_url = build_user_map_url(user_id)
     rem_text = format_remaining_time(paid_until, now)
 
     await update.message.reply_text(
@@ -3139,6 +3203,7 @@ def main() -> None:
     application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CommandHandler("user", user_info_command))
     application.add_handler(CommandHandler("admin_map", admin_map_command))
+    application.add_handler(CommandHandler("rebuild_all_maps", rebuild_all_maps_command))
     application.add_handler(CommandHandler("broadcast", broadcast_command))
     application.add_handler(CommandHandler("announce", broadcast_command))
     application.add_handler(CommandHandler("send_to", send_to_command))
