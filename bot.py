@@ -153,8 +153,7 @@ def get_valid_map_locations(user_id: int) -> list[tuple[int, float, float, str, 
         cursor = conn.cursor()
         cursor.execute("PRAGMA table_info(locations)")
         cols = {row[1] for row in cursor.fetchall()}
-        has_note = "note" in cols
-        note_col = "note" if has_note else "''"
+        note_col = "note" if "note" in cols else "''"
 
         cursor.execute(
             f"""
@@ -1051,14 +1050,6 @@ def api_delete_pin():
     raw_lon = data.get("lon")
     timestamp_str = data.get("timestamp")
 
-    try:
-        target_user_id = int(raw_user_id)
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "error": "invalid user_id"}), 400
-
-    if target_user_id <= 0:
-        return jsonify({"ok": False, "error": "invalid user_id"}), 400
-
     actor_id: int | None = None
     if raw_actor_id is not None and str(raw_actor_id).strip() != "":
         try:
@@ -1066,23 +1057,37 @@ def api_delete_pin():
         except (TypeError, ValueError):
             actor_id = None
 
+    is_admin = _is_admin_request(data, actor_id)
+    map_id = _extract_map_id_from_request(data)
+
+    target_user_id: int | None = None
+    if raw_user_id is not None and str(raw_user_id).strip() != "":
+        try:
+            target_user_id = int(raw_user_id)
+        except (TypeError, ValueError):
+            target_user_id = None
+
+    if target_user_id is None and map_id is not None:
+        target_user_id = map_id
+
+    if target_user_id is None or target_user_id <= 0:
+        return jsonify({"ok": False, "error": "invalid user_id"}), 400
+
     real_target_id = (
         target_user_id - DRAFT_TEMP_USER_BASE
         if target_user_id >= DRAFT_TEMP_USER_BASE
         else target_user_id
     )
 
-    is_admin = _is_admin_request(data, actor_id)
-    map_id = _extract_map_id_from_request(data)
-
-    # ផ្ទៀងផ្ទាត់ថា ID User និង ID Map ត្រូវគ្នា (លើកលែងតែ Admin)
-    if not is_admin and map_id is not None and map_id != real_target_id:
-        return jsonify(
-            {
-                "ok": False,
-                "error": f"ID User ({real_target_id}) មិនត្រូវនឹង ID Map ({map_id}) ទេ",
-            }
-        ), 403
+    # ប្រសិនបើមិនមែន Admin ហើយ map_id មាន ឱ្យប្រើ map_id ជាម្ចាស់ Map ពិតប្រាកដ
+    if not is_admin and map_id is not None and map_id > 0:
+        if real_target_id != map_id:
+            logger.warning(
+                "Using map_id=%s instead of mismatched user_id=%s",
+                map_id,
+                real_target_id,
+            )
+            real_target_id = map_id
 
     pin_id: int | None = None
     if raw_pin_id is not None and str(raw_pin_id).strip() != "":
@@ -1215,14 +1220,6 @@ def api_clear_pins():
     raw_actor_id = data.get("actor_id") or data.get("requester_id")
     mode = str(data.get("mode") or "live").strip().lower()
 
-    try:
-        target_user_id = int(raw_user_id)
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "error": "invalid user_id"}), 400
-
-    if target_user_id <= 0:
-        return jsonify({"ok": False, "error": "invalid user_id"}), 400
-
     actor_id: int | None = None
     if raw_actor_id is not None and str(raw_actor_id).strip() != "":
         try:
@@ -1230,22 +1227,30 @@ def api_clear_pins():
         except (TypeError, ValueError):
             actor_id = None
 
+    is_admin = _is_admin_request(data, actor_id)
+    map_id = _extract_map_id_from_request(data)
+
+    target_user_id: int | None = None
+    if raw_user_id is not None and str(raw_user_id).strip() != "":
+        try:
+            target_user_id = int(raw_user_id)
+        except (TypeError, ValueError):
+            target_user_id = None
+
+    if target_user_id is None and map_id is not None:
+        target_user_id = map_id
+
+    if target_user_id is None or target_user_id <= 0:
+        return jsonify({"ok": False, "error": "invalid user_id"}), 400
+
     real_target_id = (
         target_user_id - DRAFT_TEMP_USER_BASE
         if target_user_id >= DRAFT_TEMP_USER_BASE
         else target_user_id
     )
 
-    is_admin = _is_admin_request(data, actor_id)
-    map_id = _extract_map_id_from_request(data)
-
-    if not is_admin and map_id is not None and map_id != real_target_id:
-        return jsonify(
-            {
-                "ok": False,
-                "error": f"ID User ({real_target_id}) មិនត្រូវនឹង ID Map ({map_id}) ទេ",
-            }
-        ), 403
+    if not is_admin and map_id is not None and map_id > 0:
+        real_target_id = map_id
 
     if mode == "draft":
         deleted_count = clear_draft_pins(real_target_id)
