@@ -10,6 +10,7 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 from telegram import (
@@ -41,13 +42,13 @@ except Exception as exc:
     logging.getLogger("MotoTrackKhmer").warning("db_backup import issue: %s", exc)
 
 try:
-    from export_map import build_map
+    from map import build_map
 except Exception:
     try:
-        from map import build_map
+        from export_map import build_map
     except Exception as exc:
         build_map = None
-        logging.getLogger("MotoTrackKhmer").warning("export_map/map import issue: %s", exc)
+        logging.getLogger("MotoTrackKhmer").warning("map/export_map import issue: %s", exc)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -159,11 +160,11 @@ def verify_map_request_auth(
 
 
 def build_user_map_url(user_id: int, cache_bust: bool = True) -> str:
-    token = generate_map_token(int(user_id), role="user")
-    url = f"{MAP_BASE_URL}/maps/map_{int(user_id)}.html?token={token}"
+    user_tok = generate_map_token(user_id, role="user")
+    params = {"token": user_tok}
     if cache_bust:
-        url = f"{url}&v={int(kh_now().timestamp())}"
-    return url
+        params["v"] = str(int(kh_now().timestamp()))
+    return f"{MAP_BASE_URL}/maps/map_{user_id}.html?{urlencode(params)}"
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -420,8 +421,8 @@ def delete_draft_pin_from_db(
                         WHERE id = (
                             SELECT id FROM seed_drafts
                             WHERE target_user_id = ?
-                              AND ABS(latitude - ?) < 1e-5
-                              AND ABS(longitude - ?) < 1e-5
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
                               AND timestamp = ?
                             ORDER BY id DESC
                             LIMIT 1
@@ -438,8 +439,8 @@ def delete_draft_pin_from_db(
                         WHERE id = (
                             SELECT id FROM seed_drafts
                             WHERE target_user_id = ?
-                              AND ABS(latitude - ?) < 1e-5
-                              AND ABS(longitude - ?) < 1e-5
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
                             ORDER BY id DESC
                             LIMIT 1
                         )
@@ -582,9 +583,9 @@ def delete_single_pin_from_db(
                         WHERE id = (
                             SELECT id FROM locations
                             WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-5
-                              AND ABS(longitude - ?) < 1e-5
-                              AND TRIM(COALESCE(timestamp, '')) = TRIM(?)
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
+                              AND timestamp = ?
                             ORDER BY id DESC
                             LIMIT 1
                         )
@@ -600,8 +601,8 @@ def delete_single_pin_from_db(
                         WHERE id = (
                             SELECT id FROM locations
                             WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-5
-                              AND ABS(longitude - ?) < 1e-5
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
                             ORDER BY id DESC
                             LIMIT 1
                         )
@@ -978,28 +979,13 @@ def seed_pool_pins_to_user(
 
 def _extract_auth_token() -> str | None:
     header_tok = request.headers.get("X-Map-Token")
-    if header_tok and header_tok.strip():
+    if header_tok:
         return header_tok.strip()
-
-    auth_header = request.headers.get("Authorization")
-    if auth_header and auth_header.lower().startswith("bearer "):
-        bearer_tok = auth_header[7:].strip()
-        if bearer_tok:
-            return bearer_tok
-
     data = request.get_json(silent=True) or {}
-    if isinstance(data, dict):
-        for key in ("token", "map_token", "api_token"):
-            val = data.get(key)
-            if val is not None and str(val).strip():
-                return str(val).strip()
-
-    for q_key in ("token", "map_token", "api_token"):
-        q_tok = request.args.get(q_key)
-        if q_tok and q_tok.strip():
-            return q_tok.strip()
-
-    return None
+    if isinstance(data, dict) and data.get("token"):
+        return str(data.get("token")).strip()
+    q_tok = request.args.get("token")
+    return q_tok.strip() if q_tok else None
 
 
 @flask_app.route("/")
@@ -1012,9 +998,9 @@ def api_delete_pin():
     data = request.get_json(silent=True) or {}
     raw_user_id = data.get("user_id")
     mode = str(data.get("mode") or "live").strip().lower()
-    raw_pin_id = data.get("pin_id") if data.get("pin_id") is not None else data.get("id")
-    raw_lat = data.get("lat") if data.get("lat") is not None else data.get("latitude")
-    raw_lon = data.get("lon") if data.get("lon") is not None else data.get("longitude")
+    raw_pin_id = data.get("pin_id")
+    raw_lat = data.get("lat")
+    raw_lon = data.get("lon")
     timestamp_str = data.get("timestamp")
 
     if raw_user_id is None:
