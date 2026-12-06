@@ -359,6 +359,7 @@ def delete_draft_pin_from_db(
     lat: float | None = None,
     lon: float | None = None,
     timestamp_str: str | None = None,
+    ignore_user_id: bool = False,
 ) -> tuple[bool, int]:
     with _db_write_lock:
         conn = get_db_connection()
@@ -366,47 +367,66 @@ def delete_draft_pin_from_db(
             cursor = conn.cursor()
             deleted = 0
             if pin_id is not None:
-                cursor.execute(
-                    "DELETE FROM seed_drafts WHERE id = ? AND target_user_id = ?",
-                    (pin_id, target_user_id),
-                )
+                if ignore_user_id:
+                    cursor.execute("DELETE FROM seed_drafts WHERE id = ?", (pin_id,))
+                else:
+                    cursor.execute(
+                        "DELETE FROM seed_drafts WHERE id = ? AND target_user_id = ?",
+                        (pin_id, target_user_id),
+                    )
                 deleted = int(cursor.rowcount)
 
             if deleted == 0 and lat is not None and lon is not None:
-                if timestamp_str:
+                if ignore_user_id:
                     cursor.execute(
                         """
                         DELETE FROM seed_drafts
                         WHERE id = (
                             SELECT id FROM seed_drafts
-                            WHERE target_user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
-                              AND timestamp = ?
+                            WHERE ABS(latitude - ?) < 2e-4
+                              AND ABS(longitude - ?) < 2e-4
                             ORDER BY id DESC
                             LIMIT 1
                         )
                         """,
-                        (target_user_id, lat, lon, timestamp_str),
+                        (lat, lon),
                     )
                     deleted = int(cursor.rowcount)
+                else:
+                    if timestamp_str:
+                        cursor.execute(
+                            """
+                            DELETE FROM seed_drafts
+                            WHERE id = (
+                                SELECT id FROM seed_drafts
+                                WHERE target_user_id = ?
+                                  AND ABS(latitude - ?) < 1e-6
+                                  AND ABS(longitude - ?) < 1e-6
+                                  AND timestamp = ?
+                                ORDER BY id DESC
+                                LIMIT 1
+                            )
+                            """,
+                            (target_user_id, lat, lon, timestamp_str),
+                        )
+                        deleted = int(cursor.rowcount)
 
-                if deleted == 0:
-                    cursor.execute(
-                        """
-                        DELETE FROM seed_drafts
-                        WHERE id = (
-                            SELECT id FROM seed_drafts
-                            WHERE target_user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
-                            ORDER BY id DESC
-                            LIMIT 1
+                    if deleted == 0:
+                        cursor.execute(
+                            """
+                            DELETE FROM seed_drafts
+                            WHERE id = (
+                                SELECT id FROM seed_drafts
+                                WHERE target_user_id = ?
+                                  AND ABS(latitude - ?) < 2e-4
+                                  AND ABS(longitude - ?) < 2e-4
+                                ORDER BY id DESC
+                                LIMIT 1
+                            )
+                            """,
+                            (target_user_id, lat, lon),
                         )
-                        """,
-                        (target_user_id, lat, lon),
-                    )
-                    deleted = int(cursor.rowcount)
+                        deleted = int(cursor.rowcount)
 
             conn.commit()
             cursor.execute(
@@ -520,6 +540,7 @@ def delete_single_pin_from_db(
     lat: float | None = None,
     lon: float | None = None,
     timestamp_str: str | None = None,
+    ignore_user_id: bool = False,
 ) -> tuple[bool, int]:
     with _db_write_lock:
         conn = get_db_connection()
@@ -528,47 +549,66 @@ def delete_single_pin_from_db(
             deleted = 0
 
             if pin_id is not None:
-                cursor.execute(
-                    "DELETE FROM locations WHERE id = ? AND user_id = ?",
-                    (pin_id, user_id),
-                )
+                if ignore_user_id:
+                    cursor.execute("DELETE FROM locations WHERE id = ?", (pin_id,))
+                else:
+                    cursor.execute(
+                        "DELETE FROM locations WHERE id = ? AND user_id = ?",
+                        (pin_id, user_id),
+                    )
                 deleted = int(cursor.rowcount)
 
             if deleted == 0 and lat is not None and lon is not None:
-                if timestamp_str:
+                if ignore_user_id:
                     cursor.execute(
                         """
                         DELETE FROM locations
                         WHERE id = (
                             SELECT id FROM locations
-                            WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-4
-                              AND ABS(longitude - ?) < 1e-4
-                              AND timestamp = ?
+                            WHERE ABS(latitude - ?) < 2e-4
+                              AND ABS(longitude - ?) < 2e-4
                             ORDER BY id DESC
                             LIMIT 1
                         )
                         """,
-                        (user_id, lat, lon, timestamp_str),
+                        (lat, lon),
                     )
                     deleted = int(cursor.rowcount)
+                else:
+                    if timestamp_str:
+                        cursor.execute(
+                            """
+                            DELETE FROM locations
+                            WHERE id = (
+                                SELECT id FROM locations
+                                WHERE user_id = ?
+                                  AND ABS(latitude - ?) < 2e-4
+                                  AND ABS(longitude - ?) < 2e-4
+                                  AND timestamp = ?
+                                ORDER BY id DESC
+                                LIMIT 1
+                            )
+                            """,
+                            (user_id, lat, lon, timestamp_str),
+                        )
+                        deleted = int(cursor.rowcount)
 
-                if deleted == 0:
-                    cursor.execute(
-                        """
-                        DELETE FROM locations
-                        WHERE id = (
-                            SELECT id FROM locations
-                            WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-4
-                              AND ABS(longitude - ?) < 1e-4
-                            ORDER BY id DESC
-                            LIMIT 1
+                    if deleted == 0:
+                        cursor.execute(
+                            """
+                            DELETE FROM locations
+                            WHERE id = (
+                                SELECT id FROM locations
+                                WHERE user_id = ?
+                                  AND ABS(latitude - ?) < 2e-4
+                                  AND ABS(longitude - ?) < 2e-4
+                                ORDER BY id DESC
+                                LIMIT 1
+                            )
+                            """,
+                            (user_id, lat, lon),
                         )
-                        """,
-                        (user_id, lat, lon),
-                    )
-                    deleted = int(cursor.rowcount)
+                        deleted = int(cursor.rowcount)
 
             conn.commit()
         finally:
@@ -921,6 +961,39 @@ def seed_pool_pins_to_user(
             conn.close()
 
 
+def _extract_map_id_from_request(data: dict) -> int | None:
+    """ទាញ ID ពី map_id / map_name ឬ Referer ដើម្បីផ្ទៀងថា ID User និង ID Map ត្រូវគ្នា"""
+    raw_map_id = data.get("map_id")
+    if raw_map_id is not None and str(raw_map_id).strip() != "":
+        try:
+            return int(raw_map_id)
+        except (TypeError, ValueError):
+            pass
+
+    raw_map_name = str(data.get("map_name") or data.get("map_file") or "")
+    m_name = re.search(r"map_(?:admin_|preview_)?(\d+)\.html", raw_map_name)
+    if m_name:
+        return int(m_name.group(1))
+
+    referer = str(request.headers.get("Referer") or "")
+    m_ref = re.search(r"map_(?:admin_|preview_)?(\d+)\.html", referer)
+    if m_ref:
+        return int(m_ref.group(1))
+
+    return None
+
+
+def _is_admin_request(data: dict, requester_user_id: int | None) -> bool:
+    if requester_user_id is not None and int(requester_user_id) == ADMIN_USER_ID:
+        return True
+    if str(data.get("role") or "").strip().lower() == "admin":
+        return True
+    referer = str(request.headers.get("Referer") or "")
+    if re.search(r"/maps/map_admin_\d+\.html", referer):
+        return True
+    return False
+
+
 def _pin_belongs_to_user(
     user_id: int,
     pin_id: int | None = None,
@@ -932,32 +1005,12 @@ def _pin_belongs_to_user(
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        if is_draft:
-            if pin_id is not None:
-                cursor.execute(
-                    "SELECT 1 FROM seed_drafts WHERE id = ? AND target_user_id = ? LIMIT 1",
-                    (pin_id, user_id),
-                )
-                if cursor.fetchone():
-                    return True
-            if lat is not None and lon is not None:
-                cursor.execute(
-                    """
-                    SELECT 1 FROM seed_drafts
-                    WHERE target_user_id = ?
-                      AND ABS(latitude - ?) < 1e-4
-                      AND ABS(longitude - ?) < 1e-4
-                    LIMIT 1
-                    """,
-                    (user_id, lat, lon),
-                )
-                if cursor.fetchone():
-                    return True
-            return False
+        table = "seed_drafts" if is_draft else "locations"
+        user_col = "target_user_id" if is_draft else "user_id"
 
         if pin_id is not None:
             cursor.execute(
-                "SELECT 1 FROM locations WHERE id = ? AND user_id = ? LIMIT 1",
+                f"SELECT 1 FROM {table} WHERE id = ? AND {user_col} = ? LIMIT 1",
                 (pin_id, user_id),
             )
             if cursor.fetchone():
@@ -965,11 +1018,11 @@ def _pin_belongs_to_user(
 
         if lat is not None and lon is not None:
             cursor.execute(
-                """
-                SELECT 1 FROM locations
-                WHERE user_id = ?
-                  AND ABS(latitude - ?) < 1e-4
-                  AND ABS(longitude - ?) < 1e-4
+                f"""
+                SELECT 1 FROM {table}
+                WHERE {user_col} = ?
+                  AND ABS(latitude - ?) < 2e-4
+                  AND ABS(longitude - ?) < 2e-4
                 LIMIT 1
                 """,
                 (user_id, lat, lon),
@@ -991,6 +1044,7 @@ def home():
 def api_delete_pin():
     data = request.get_json(silent=True) or {}
     raw_user_id = data.get("user_id")
+    raw_actor_id = data.get("actor_id") or data.get("requester_id")
     mode = str(data.get("mode") or "live").strip().lower()
     raw_pin_id = data.get("pin_id")
     raw_lat = data.get("lat")
@@ -1005,11 +1059,30 @@ def api_delete_pin():
     if target_user_id <= 0:
         return jsonify({"ok": False, "error": "invalid user_id"}), 400
 
+    actor_id: int | None = None
+    if raw_actor_id is not None and str(raw_actor_id).strip() != "":
+        try:
+            actor_id = int(raw_actor_id)
+        except (TypeError, ValueError):
+            actor_id = None
+
     real_target_id = (
         target_user_id - DRAFT_TEMP_USER_BASE
         if target_user_id >= DRAFT_TEMP_USER_BASE
         else target_user_id
     )
+
+    is_admin = _is_admin_request(data, actor_id)
+    map_id = _extract_map_id_from_request(data)
+
+    # ផ្ទៀងផ្ទាត់ថា ID User និង ID Map ត្រូវគ្នា (លើកលែងតែ Admin)
+    if not is_admin and map_id is not None and map_id != real_target_id:
+        return jsonify(
+            {
+                "ok": False,
+                "error": f"ID User ({real_target_id}) មិនត្រូវនឹង ID Map ({map_id}) ទេ",
+            }
+        ), 403
 
     pin_id: int | None = None
     if raw_pin_id is not None and str(raw_pin_id).strip() != "":
@@ -1030,20 +1103,21 @@ def api_delete_pin():
 
     ts_clean = str(timestamp_str).strip() if timestamp_str else None
 
-    if not _pin_belongs_to_user(
-        real_target_id,
-        pin_id=pin_id,
-        lat=lat,
-        lon=lon,
-        timestamp_str=ts_clean,
-        is_draft=(mode == "draft"),
-    ):
-        return jsonify(
-            {
-                "ok": False,
-                "error": f"Pin នេះមិនមែនជារបស់ User {real_target_id} ទេ",
-            }
-        ), 403
+    if not is_admin:
+        if not _pin_belongs_to_user(
+            real_target_id,
+            pin_id=pin_id,
+            lat=lat,
+            lon=lon,
+            timestamp_str=ts_clean,
+            is_draft=(mode == "draft"),
+        ):
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": f"Pin នេះមិនមែនជារបស់ User {real_target_id} ទេ",
+                }
+            ), 403
 
     if mode == "draft":
         deleted, remaining_draft = delete_draft_pin_from_db(
@@ -1052,6 +1126,7 @@ def api_delete_pin():
             lat=lat,
             lon=lon,
             timestamp_str=ts_clean,
+            ignore_user_id=is_admin,
         )
         if deleted:
             rebuild_preview_map_sync(real_target_id)
@@ -1073,6 +1148,7 @@ def api_delete_pin():
         lat=lat,
         lon=lon,
         timestamp_str=ts_clean,
+        ignore_user_id=is_admin,
     )
 
     if deleted:
@@ -1136,6 +1212,7 @@ def api_update_pin_note():
 def api_clear_pins():
     data = request.get_json(silent=True) or {}
     raw_user_id = data.get("user_id")
+    raw_actor_id = data.get("actor_id") or data.get("requester_id")
     mode = str(data.get("mode") or "live").strip().lower()
 
     try:
@@ -1146,11 +1223,29 @@ def api_clear_pins():
     if target_user_id <= 0:
         return jsonify({"ok": False, "error": "invalid user_id"}), 400
 
+    actor_id: int | None = None
+    if raw_actor_id is not None and str(raw_actor_id).strip() != "":
+        try:
+            actor_id = int(raw_actor_id)
+        except (TypeError, ValueError):
+            actor_id = None
+
     real_target_id = (
         target_user_id - DRAFT_TEMP_USER_BASE
         if target_user_id >= DRAFT_TEMP_USER_BASE
         else target_user_id
     )
+
+    is_admin = _is_admin_request(data, actor_id)
+    map_id = _extract_map_id_from_request(data)
+
+    if not is_admin and map_id is not None and map_id != real_target_id:
+        return jsonify(
+            {
+                "ok": False,
+                "error": f"ID User ({real_target_id}) មិនត្រូវនឹង ID Map ({map_id}) ទេ",
+            }
+        ), 403
 
     if mode == "draft":
         deleted_count = clear_draft_pins(real_target_id)
