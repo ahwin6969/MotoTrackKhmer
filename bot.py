@@ -36,9 +36,20 @@ except Exception as exc:
     backup_db_to_telegram = None
     restore_db_from_file = None
     restore_latest_db_from_telegram = None
-    logging.getLogger("MotoTrackKhmer").warning("db_backup import issue: %s", exc)
+    logging.getLogger("MotoTrackKhmer").warning(
+        "db_backup import issue: %s", exc
+    )
 
-from export_map import build_map
+try:
+    from map import build_map
+except Exception:
+    try:
+        from export_map import build_map
+    except Exception as exc:
+        build_map = None
+        logging.getLogger("MotoTrackKhmer").warning(
+            "map/export_map import issue: %s", exc
+        )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -99,31 +110,11 @@ _pending_broadcast: dict[int, str] = {}
 
 MAP_FILE_PATTERN = re.compile(r"^map_\d+\.html$")
 PREVIEW_MAP_PATTERN = re.compile(r"^map_preview_\d+\.html$")
-ADMIN_MAP_PATTERN = re.compile(r"^map_admin_\d+\.html$")
 flask_app = Flask(__name__)
 
 
 def kh_now() -> datetime:
     return datetime.now(timezone.utc).astimezone(KH_TZ).replace(tzinfo=None)
-
-
-def _parse_dt(value: str | None, fallback: datetime) -> datetime:
-    if not value:
-        return fallback
-    raw = str(value).strip()
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
-        try:
-            return datetime.strptime(raw[:19], fmt)
-        except ValueError:
-            continue
-    return fallback
-
-
-def build_user_map_url(user_id: int, cache_bust: bool = True) -> str:
-    base = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
-    if cache_bust:
-        return f"{base}?v={int(kh_now().timestamp())}"
-    return base
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -147,88 +138,36 @@ def build_fare_note_keyboard(location_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def get_valid_map_locations(user_id: int) -> list[tuple[int, float, float, str, str]]:
+def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("PRAGMA table_info(locations)")
-        cols = {row[1] for row in cursor.fetchall()}
-        note_col = "note" if "note" in cols else "''"
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (user_id,),
+        )
+        remaining_pins = int(cursor.fetchone()[0])
 
         cursor.execute(
-            f"""
-            SELECT id, latitude, longitude, timestamp, {note_col}
+            """
+            SELECT latitude, longitude
             FROM locations
             WHERE user_id = ?
-            ORDER BY id ASC
+            ORDER BY id DESC
+            LIMIT 1
             """,
             (user_id,),
         )
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
-
-    valid: list[tuple[int, float, float, str, str]] = []
-    for row in rows:
-        try:
-            lat = float(row[1])
-            lon = float(row[2])
-        except (TypeError, ValueError):
-            continue
-        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-            continue
-        if lat == 0.0 and lon == 0.0:
-            continue
-        valid.append(
-            (
-                int(row[0]),
-                lat,
-                lon,
-                str(row[3] or "").strip(),
-                str(row[4] or "").strip(),
-            )
-        )
-    return valid
-
-
-def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
-    valid_points = get_valid_map_locations(user_id)
-    count = len(valid_points)
-    if count == 0:
-        return 0, None, None
-    last_pt = valid_points[-1]
-    return count, last_pt[1], last_pt[2]
-
-
-def get_all_map_user_ids() -> list[int]:
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        user_ids: set[int] = set()
-        for sql in (
-            """
-            SELECT user_id FROM subscriptions
-            WHERE user_id > 0
-              AND user_id NOT IN (?, ?)
-              AND user_id < ?
-            """,
-            """
-            SELECT DISTINCT user_id FROM locations
-            WHERE user_id > 0
-              AND user_id NOT IN (?, ?)
-              AND user_id < ?
-            """,
-        ):
-            cursor.execute(sql, (PREMIUM_POOL_USER_ID, SUPER_POOL_USER_ID, DRAFT_TEMP_USER_BASE))
-            for row in cursor.fetchall():
-                if row[0] is not None:
-                    user_ids.add(int(row[0]))
-        return sorted(user_ids)
+        last_row = cursor.fetchone()
+        last_lat = float(last_row[0]) if last_row else None
+        last_lon = float(last_row[1]) if last_row else None
+        return remaining_pins, last_lat, last_lon
     finally:
         conn.close()
 
 
 def get_all_broadcast_user_ids(only_active: bool = False) -> list[int]:
+    """ទាញយកបញ្ជី User IDs ទាំងអស់ពី subscriptions និង locations (កាត់ Pool/Draft ចេញ)។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -280,9 +219,23 @@ def get_all_broadcast_user_ids(only_active: bool = False) -> list[int]:
 
 
 def get_pool_pin_counts() -> tuple[int, int]:
-    std_cnt, _, _ = get_user_location_stats(PREMIUM_POOL_USER_ID)
-    sup_cnt, _, _ = get_user_location_stats(SUPER_POOL_USER_ID)
-    return std_cnt, sup_cnt
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (PREMIUM_POOL_USER_ID,),
+        )
+        std_count = int(cursor.fetchone()[0])
+
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (SUPER_POOL_USER_ID,),
+        )
+        super_count = int(cursor.fetchone()[0])
+        return std_count, super_count
+    finally:
+        conn.close()
 
 
 def get_draft_count(target_user_id: int) -> int:
@@ -358,7 +311,6 @@ def delete_draft_pin_from_db(
     lat: float | None = None,
     lon: float | None = None,
     timestamp_str: str | None = None,
-    ignore_user_id: bool = False,
 ) -> tuple[bool, int]:
     with _db_write_lock:
         conn = get_db_connection()
@@ -366,66 +318,47 @@ def delete_draft_pin_from_db(
             cursor = conn.cursor()
             deleted = 0
             if pin_id is not None:
-                if ignore_user_id:
-                    cursor.execute("DELETE FROM seed_drafts WHERE id = ?", (pin_id,))
-                else:
-                    cursor.execute(
-                        "DELETE FROM seed_drafts WHERE id = ? AND target_user_id = ?",
-                        (pin_id, target_user_id),
-                    )
+                cursor.execute(
+                    "DELETE FROM seed_drafts WHERE id = ? AND target_user_id = ?",
+                    (pin_id, target_user_id),
+                )
                 deleted = int(cursor.rowcount)
 
             if deleted == 0 and lat is not None and lon is not None:
-                if ignore_user_id:
+                if timestamp_str:
                     cursor.execute(
                         """
                         DELETE FROM seed_drafts
                         WHERE id = (
                             SELECT id FROM seed_drafts
-                            WHERE ABS(latitude - ?) < 2e-4
-                              AND ABS(longitude - ?) < 2e-4
+                            WHERE target_user_id = ?
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
+                              AND timestamp = ?
                             ORDER BY id DESC
                             LIMIT 1
                         )
                         """,
-                        (lat, lon),
+                        (target_user_id, lat, lon, timestamp_str),
                     )
                     deleted = int(cursor.rowcount)
-                else:
-                    if timestamp_str:
-                        cursor.execute(
-                            """
-                            DELETE FROM seed_drafts
-                            WHERE id = (
-                                SELECT id FROM seed_drafts
-                                WHERE target_user_id = ?
-                                  AND ABS(latitude - ?) < 1e-6
-                                  AND ABS(longitude - ?) < 1e-6
-                                  AND timestamp = ?
-                                ORDER BY id DESC
-                                LIMIT 1
-                            )
-                            """,
-                            (target_user_id, lat, lon, timestamp_str),
-                        )
-                        deleted = int(cursor.rowcount)
 
-                    if deleted == 0:
-                        cursor.execute(
-                            """
-                            DELETE FROM seed_drafts
-                            WHERE id = (
-                                SELECT id FROM seed_drafts
-                                WHERE target_user_id = ?
-                                  AND ABS(latitude - ?) < 2e-4
-                                  AND ABS(longitude - ?) < 2e-4
-                                ORDER BY id DESC
-                                LIMIT 1
-                            )
-                            """,
-                            (target_user_id, lat, lon),
+                if deleted == 0:
+                    cursor.execute(
+                        """
+                        DELETE FROM seed_drafts
+                        WHERE id = (
+                            SELECT id FROM seed_drafts
+                            WHERE target_user_id = ?
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
+                            ORDER BY id DESC
+                            LIMIT 1
                         )
-                        deleted = int(cursor.rowcount)
+                        """,
+                        (target_user_id, lat, lon),
+                    )
+                    deleted = int(cursor.rowcount)
 
             conn.commit()
             cursor.execute(
@@ -498,35 +431,20 @@ def confirm_and_append_draft_to_user(target_user_id: int) -> int:
             conn.close()
 
 
-def update_pin_note_in_db(
-    location_id: int,
-    user_id: int,
-    note_text: str,
-    allow_any_user: bool = False,
-) -> bool:
+def update_pin_note_in_db(location_id: int, user_id: int, note_text: str) -> bool:
     clean_note = note_text.strip()[:250]
     with _db_write_lock:
         conn = get_db_connection()
         try:
             cursor = conn.cursor()
-            if allow_any_user:
-                cursor.execute(
-                    """
-                    UPDATE locations
-                    SET note = ?
-                    WHERE id = ?
-                    """,
-                    (clean_note, location_id),
-                )
-            else:
-                cursor.execute(
-                    """
-                    UPDATE locations
-                    SET note = ?
-                    WHERE id = ? AND user_id = ?
-                    """,
-                    (clean_note, location_id, user_id),
-                )
+            cursor.execute(
+                """
+                UPDATE locations
+                SET note = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (clean_note, location_id, user_id),
+            )
             conn.commit()
             return int(cursor.rowcount) > 0
         finally:
@@ -539,7 +457,6 @@ def delete_single_pin_from_db(
     lat: float | None = None,
     lon: float | None = None,
     timestamp_str: str | None = None,
-    ignore_user_id: bool = False,
 ) -> tuple[bool, int]:
     with _db_write_lock:
         conn = get_db_connection()
@@ -548,73 +465,57 @@ def delete_single_pin_from_db(
             deleted = 0
 
             if pin_id is not None:
-                if ignore_user_id:
-                    cursor.execute("DELETE FROM locations WHERE id = ?", (pin_id,))
-                else:
-                    cursor.execute(
-                        "DELETE FROM locations WHERE id = ? AND user_id = ?",
-                        (pin_id, user_id),
-                    )
+                cursor.execute(
+                    "DELETE FROM locations WHERE id = ? AND user_id = ?",
+                    (pin_id, user_id),
+                )
                 deleted = int(cursor.rowcount)
 
             if deleted == 0 and lat is not None and lon is not None:
-                if ignore_user_id:
+                if timestamp_str:
                     cursor.execute(
                         """
                         DELETE FROM locations
                         WHERE id = (
                             SELECT id FROM locations
-                            WHERE ABS(latitude - ?) < 2e-4
-                              AND ABS(longitude - ?) < 2e-4
+                            WHERE user_id = ?
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
+                              AND timestamp = ?
                             ORDER BY id DESC
                             LIMIT 1
                         )
                         """,
-                        (lat, lon),
+                        (user_id, lat, lon, timestamp_str),
                     )
                     deleted = int(cursor.rowcount)
-                else:
-                    if timestamp_str:
-                        cursor.execute(
-                            """
-                            DELETE FROM locations
-                            WHERE id = (
-                                SELECT id FROM locations
-                                WHERE user_id = ?
-                                  AND ABS(latitude - ?) < 2e-4
-                                  AND ABS(longitude - ?) < 2e-4
-                                  AND timestamp = ?
-                                ORDER BY id DESC
-                                LIMIT 1
-                            )
-                            """,
-                            (user_id, lat, lon, timestamp_str),
-                        )
-                        deleted = int(cursor.rowcount)
 
-                    if deleted == 0:
-                        cursor.execute(
-                            """
-                            DELETE FROM locations
-                            WHERE id = (
-                                SELECT id FROM locations
-                                WHERE user_id = ?
-                                  AND ABS(latitude - ?) < 2e-4
-                                  AND ABS(longitude - ?) < 2e-4
-                                ORDER BY id DESC
-                                LIMIT 1
-                            )
-                            """,
-                            (user_id, lat, lon),
+                if deleted == 0:
+                    cursor.execute(
+                        """
+                        DELETE FROM locations
+                        WHERE id = (
+                            SELECT id FROM locations
+                            WHERE user_id = ?
+                              AND ABS(latitude - ?) < 1e-6
+                              AND ABS(longitude - ?) < 1e-6
+                            ORDER BY id DESC
+                            LIMIT 1
                         )
-                        deleted = int(cursor.rowcount)
+                        """,
+                        (user_id, lat, lon),
+                    )
+                    deleted = int(cursor.rowcount)
 
             conn.commit()
+            cursor.execute(
+                "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+                (user_id,),
+            )
+            remaining_pins = int(cursor.fetchone()[0])
+            return deleted > 0, remaining_pins
         finally:
             conn.close()
-
-    remaining_pins, _, _ = get_user_location_stats(user_id)
-    return deleted > 0, remaining_pins
 
 
 def delete_user_pins(user_id: int) -> int:
@@ -633,72 +534,47 @@ def delete_user_pins(user_id: int) -> int:
             conn.close()
 
 
-def _call_build_map_with_extra(
-    *,
-    user_id: int | None,
-    output_path: Path,
-    can_edit_note: bool,
-    remaining_pins: int,
-    is_draft_preview: bool = False,
-    real_user_id: int | None = None,
-) -> None:
-    try:
-        build_map(
-            user_id=user_id,
-            db_path=DB_PATH,
-            output_path=output_path,
-            output_dir=MAPS_DIR,
-            can_edit_note=can_edit_note,
-            remaining_pins=remaining_pins,
-            is_draft_preview=is_draft_preview,
-            real_user_id=real_user_id,
-        )
-    except TypeError:
-        build_map(
-            user_id=user_id,
-            db_path=DB_PATH,
-            output_path=output_path,
-            output_dir=MAPS_DIR,
-        )
-
-
 def rebuild_user_map_sync(user_id: int) -> None:
+    if build_map is None:
+        logger.error("build_map is not available; cannot rebuild map for user %s", user_id)
+        return
     try:
         MAPS_DIR.mkdir(parents=True, exist_ok=True)
-        rem_pins, _, _ = get_user_location_stats(user_id)
-
-        user_map_file = MAPS_DIR / f"map_{user_id}.html"
-        _call_build_map_with_extra(
+        map_file = MAPS_DIR / f"map_{user_id}.html"
+        build_map(
             user_id=user_id,
-            output_path=user_map_file,
-            can_edit_note=False,
-            remaining_pins=rem_pins,
-            is_draft_preview=False,
-            real_user_id=user_id,
-        )
-
-        admin_map_file = MAPS_DIR / f"map_admin_{user_id}.html"
-        _call_build_map_with_extra(
-            user_id=user_id,
-            output_path=admin_map_file,
-            can_edit_note=True,
-            remaining_pins=rem_pins,
-            is_draft_preview=False,
-            real_user_id=user_id,
+            db_path=DB_PATH,
+            output_path=map_file,
+            output_dir=MAPS_DIR,
         )
     except Exception:
         logger.exception("Failed to rebuild map for user %s", user_id)
 
 
 async def rebuild_user_map(user_id: int) -> None:
+    if build_map is None:
+        logger.error("build_map is not available; cannot rebuild map for user %s", user_id)
+        return
     async with _map_lock:
-        await asyncio.to_thread(rebuild_user_map_sync, user_id)
+        try:
+            MAPS_DIR.mkdir(parents=True, exist_ok=True)
+            map_file = MAPS_DIR / f"map_{user_id}.html"
+            await asyncio.to_thread(
+                build_map,
+                user_id=user_id,
+                db_path=DB_PATH,
+                output_path=map_file,
+                output_dir=MAPS_DIR,
+            )
+        except Exception:
+            logger.exception("Failed to build map for user %s", user_id)
 
 
 def rebuild_preview_map_sync(target_user_id: int) -> None:
+    if build_map is None:
+        return
     temp_draft_uid = DRAFT_TEMP_USER_BASE + int(target_user_id)
     now_str = kh_now().strftime("%Y-%m-%d %H:%M:%S")
-    draft_count = 0
     with _db_write_lock:
         conn = get_db_connection()
         try:
@@ -713,7 +589,6 @@ def rebuild_preview_map_sync(target_user_id: int) -> None:
                 (target_user_id,),
             )
             draft_rows = cursor.fetchall()
-            draft_count = len(draft_rows)
 
             cursor.execute("DELETE FROM locations WHERE user_id = ?", (temp_draft_uid,))
             for lat, lon, ts_str, note_str in draft_rows:
@@ -737,13 +612,11 @@ def rebuild_preview_map_sync(target_user_id: int) -> None:
     try:
         MAPS_DIR.mkdir(parents=True, exist_ok=True)
         preview_file = MAPS_DIR / f"map_preview_{target_user_id}.html"
-        _call_build_map_with_extra(
+        build_map(
             user_id=temp_draft_uid,
+            db_path=DB_PATH,
             output_path=preview_file,
-            can_edit_note=True,
-            remaining_pins=draft_count,
-            is_draft_preview=True,
-            real_user_id=target_user_id,
+            output_dir=MAPS_DIR,
         )
     finally:
         with _db_write_lock:
@@ -960,80 +833,6 @@ def seed_pool_pins_to_user(
             conn.close()
 
 
-def _extract_map_id_from_request(data: dict) -> int | None:
-    """ទាញ ID ពី map_id / map_name ឬ Referer ដើម្បីផ្ទៀងថា ID User និង ID Map ត្រូវគ្នា"""
-    raw_map_id = data.get("map_id")
-    if raw_map_id is not None and str(raw_map_id).strip() != "":
-        try:
-            return int(raw_map_id)
-        except (TypeError, ValueError):
-            pass
-
-    raw_map_name = str(data.get("map_name") or data.get("map_file") or "")
-    m_name = re.search(r"map_(?:admin_|preview_)?(\d+)\.html", raw_map_name)
-    if m_name:
-        return int(m_name.group(1))
-
-    referer = str(request.headers.get("Referer") or "")
-    m_ref = re.search(r"map_(?:admin_|preview_)?(\d+)\.html", referer)
-    if m_ref:
-        return int(m_ref.group(1))
-
-    return None
-
-
-def _is_admin_request(data: dict, requester_user_id: int | None) -> bool:
-    if requester_user_id is not None and int(requester_user_id) == ADMIN_USER_ID:
-        return True
-    if str(data.get("role") or "").strip().lower() == "admin":
-        return True
-    referer = str(request.headers.get("Referer") or "")
-    if re.search(r"/maps/map_admin_\d+\.html", referer):
-        return True
-    return False
-
-
-def _pin_belongs_to_user(
-    user_id: int,
-    pin_id: int | None = None,
-    lat: float | None = None,
-    lon: float | None = None,
-    timestamp_str: str | None = None,
-    is_draft: bool = False,
-) -> bool:
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        table = "seed_drafts" if is_draft else "locations"
-        user_col = "target_user_id" if is_draft else "user_id"
-
-        if pin_id is not None:
-            cursor.execute(
-                f"SELECT 1 FROM {table} WHERE id = ? AND {user_col} = ? LIMIT 1",
-                (pin_id, user_id),
-            )
-            if cursor.fetchone():
-                return True
-
-        if lat is not None and lon is not None:
-            cursor.execute(
-                f"""
-                SELECT 1 FROM {table}
-                WHERE {user_col} = ?
-                  AND ABS(latitude - ?) < 2e-4
-                  AND ABS(longitude - ?) < 2e-4
-                LIMIT 1
-                """,
-                (user_id, lat, lon),
-            )
-            if cursor.fetchone():
-                return True
-
-        return False
-    finally:
-        conn.close()
-
-
 @flask_app.route("/")
 def home():
     return "MotoTrackKhmer Bot & Web Service is running!"
@@ -1043,51 +842,19 @@ def home():
 def api_delete_pin():
     data = request.get_json(silent=True) or {}
     raw_user_id = data.get("user_id")
-    raw_actor_id = data.get("actor_id") or data.get("requester_id")
     mode = str(data.get("mode") or "live").strip().lower()
     raw_pin_id = data.get("pin_id")
     raw_lat = data.get("lat")
     raw_lon = data.get("lon")
     timestamp_str = data.get("timestamp")
 
-    actor_id: int | None = None
-    if raw_actor_id is not None and str(raw_actor_id).strip() != "":
-        try:
-            actor_id = int(raw_actor_id)
-        except (TypeError, ValueError):
-            actor_id = None
+    if raw_user_id is None:
+        return jsonify({"ok": False, "error": "missing user_id"}), 400
 
-    is_admin = _is_admin_request(data, actor_id)
-    map_id = _extract_map_id_from_request(data)
-
-    target_user_id: int | None = None
-    if raw_user_id is not None and str(raw_user_id).strip() != "":
-        try:
-            target_user_id = int(raw_user_id)
-        except (TypeError, ValueError):
-            target_user_id = None
-
-    if target_user_id is None and map_id is not None:
-        target_user_id = map_id
-
-    if target_user_id is None or target_user_id <= 0:
+    try:
+        target_user_id = int(raw_user_id)
+    except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "invalid user_id"}), 400
-
-    real_target_id = (
-        target_user_id - DRAFT_TEMP_USER_BASE
-        if target_user_id >= DRAFT_TEMP_USER_BASE
-        else target_user_id
-    )
-
-    # ប្រសិនបើមិនមែន Admin ហើយ map_id មាន ឱ្យប្រើ map_id ជាម្ចាស់ Map ពិតប្រាកដ
-    if not is_admin and map_id is not None and map_id > 0:
-        if real_target_id != map_id:
-            logger.warning(
-                "Using map_id=%s instead of mismatched user_id=%s",
-                map_id,
-                real_target_id,
-            )
-            real_target_id = map_id
 
     pin_id: int | None = None
     if raw_pin_id is not None and str(raw_pin_id).strip() != "":
@@ -1108,38 +875,22 @@ def api_delete_pin():
 
     ts_clean = str(timestamp_str).strip() if timestamp_str else None
 
-    if not is_admin:
-        if not _pin_belongs_to_user(
-            real_target_id,
-            pin_id=pin_id,
-            lat=lat,
-            lon=lon,
-            timestamp_str=ts_clean,
-            is_draft=(mode == "draft"),
-        ):
-            return jsonify(
-                {
-                    "ok": False,
-                    "error": f"Pin នេះមិនមែនជារបស់ User {real_target_id} ទេ",
-                }
-            ), 403
-
-    if mode == "draft":
+    if mode == "draft" and target_user_id >= DRAFT_TEMP_USER_BASE:
+        real_user_id = target_user_id - DRAFT_TEMP_USER_BASE
         deleted, remaining_draft = delete_draft_pin_from_db(
-            target_user_id=real_target_id,
+            target_user_id=real_user_id,
             pin_id=pin_id,
             lat=lat,
             lon=lon,
             timestamp_str=ts_clean,
-            ignore_user_id=is_admin,
         )
         if deleted:
-            rebuild_preview_map_sync(real_target_id)
+            rebuild_preview_map_sync(real_user_id)
         return jsonify(
             {
                 "ok": deleted,
                 "deleted": deleted,
-                "user_id": real_target_id,
+                "user_id": real_user_id,
                 "remaining_pins": remaining_draft,
                 "message": "បានលុប Pin ចេញពីកញ្ចប់ Draft Preview រួចរាល់"
                 if deleted
@@ -1148,22 +899,21 @@ def api_delete_pin():
         ), (200 if deleted else 404)
 
     deleted, remaining_pins = delete_single_pin_from_db(
-        user_id=real_target_id,
+        user_id=target_user_id,
         pin_id=pin_id,
         lat=lat,
         lon=lon,
         timestamp_str=ts_clean,
-        ignore_user_id=is_admin,
     )
 
     if deleted:
-        rebuild_user_map_sync(real_target_id)
+        rebuild_user_map_sync(target_user_id)
 
     return jsonify(
         {
             "ok": deleted,
             "deleted": deleted,
-            "user_id": real_target_id,
+            "user_id": target_user_id,
             "remaining_pins": remaining_pins,
             "message": "បានលុប Pin ចេញពី Database និង Update Map រួចរាល់"
             if deleted
@@ -1172,106 +922,40 @@ def api_delete_pin():
     ), (200 if deleted else 404)
 
 
-@flask_app.route("/api/update-pin-note", methods=["POST"])
-def api_update_pin_note():
-    data = request.get_json(silent=True) or {}
-    raw_user_id = data.get("user_id")
-    raw_pin_id = data.get("pin_id")
-    note_val = str(data.get("note") if data.get("note") is not None else "").strip()
-
-    try:
-        target_user_id = int(raw_user_id)
-        pin_id = int(raw_pin_id)
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "error": "invalid user_id or pin_id"}), 400
-
-    real_target_id = (
-        target_user_id - DRAFT_TEMP_USER_BASE
-        if target_user_id >= DRAFT_TEMP_USER_BASE
-        else target_user_id
-    )
-
-    updated = update_pin_note_in_db(
-        location_id=pin_id,
-        user_id=real_target_id,
-        note_text=note_val,
-        allow_any_user=True,
-    )
-    if updated:
-        rebuild_user_map_sync(real_target_id)
-
-    return jsonify(
-        {
-            "ok": updated,
-            "user_id": real_target_id,
-            "pin_id": pin_id,
-            "note": note_val[:250],
-            "message": "បានកែតម្រូវ Note របស់ Pin រួចរាល់"
-            if updated
-            else "រកមិនឃើញ Pin ដើម្បីកែតម្រូវទេ",
-        }
-    ), (200 if updated else 404)
-
-
 @flask_app.route("/api/clear-pins", methods=["POST"])
 def api_clear_pins():
     data = request.get_json(silent=True) or {}
     raw_user_id = data.get("user_id")
-    raw_actor_id = data.get("actor_id") or data.get("requester_id")
     mode = str(data.get("mode") or "live").strip().lower()
+    if raw_user_id is None:
+        return jsonify({"ok": False, "error": "missing user_id"}), 400
 
-    actor_id: int | None = None
-    if raw_actor_id is not None and str(raw_actor_id).strip() != "":
-        try:
-            actor_id = int(raw_actor_id)
-        except (TypeError, ValueError):
-            actor_id = None
-
-    is_admin = _is_admin_request(data, actor_id)
-    map_id = _extract_map_id_from_request(data)
-
-    target_user_id: int | None = None
-    if raw_user_id is not None and str(raw_user_id).strip() != "":
-        try:
-            target_user_id = int(raw_user_id)
-        except (TypeError, ValueError):
-            target_user_id = None
-
-    if target_user_id is None and map_id is not None:
-        target_user_id = map_id
-
-    if target_user_id is None or target_user_id <= 0:
+    try:
+        target_user_id = int(raw_user_id)
+    except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "invalid user_id"}), 400
 
-    real_target_id = (
-        target_user_id - DRAFT_TEMP_USER_BASE
-        if target_user_id >= DRAFT_TEMP_USER_BASE
-        else target_user_id
-    )
-
-    if not is_admin and map_id is not None and map_id > 0:
-        real_target_id = map_id
-
-    if mode == "draft":
-        deleted_count = clear_draft_pins(real_target_id)
-        rebuild_preview_map_sync(real_target_id)
+    if mode == "draft" and target_user_id >= DRAFT_TEMP_USER_BASE:
+        real_user_id = target_user_id - DRAFT_TEMP_USER_BASE
+        deleted_count = clear_draft_pins(real_user_id)
+        rebuild_preview_map_sync(real_user_id)
         return jsonify(
             {
                 "ok": True,
-                "user_id": real_target_id,
+                "user_id": real_user_id,
                 "deleted_count": deleted_count,
                 "remaining_pins": 0,
                 "message": f"បានលុប Pin Draft ទាំងអស់ ({deleted_count} Pin) រួចរាល់",
             }
         ), 200
 
-    deleted_count = delete_user_pins(real_target_id)
-    rebuild_user_map_sync(real_target_id)
+    deleted_count = delete_user_pins(target_user_id)
+    rebuild_user_map_sync(target_user_id)
 
     return jsonify(
         {
             "ok": True,
-            "user_id": real_target_id,
+            "user_id": target_user_id,
             "deleted_count": deleted_count,
             "remaining_pins": 0,
             "message": f"បានលុប Pin ទាំងអស់ ({deleted_count} Pin) ចេញពី Database រួចរាល់",
@@ -1279,17 +963,9 @@ def api_clear_pins():
     ), 200
 
 
-def _is_allowed_map_filename(filename: str) -> bool:
-    return bool(
-        MAP_FILE_PATTERN.match(filename)
-        or PREVIEW_MAP_PATTERN.match(filename)
-        or ADMIN_MAP_PATTERN.match(filename)
-    )
-
-
 @flask_app.route("/maps/<path:filename>")
 def serve_map(filename):
-    if not _is_allowed_map_filename(filename):
+    if not (MAP_FILE_PATTERN.match(filename) or PREVIEW_MAP_PATTERN.match(filename)):
         abort(404)
     resp = send_from_directory(MAPS_DIR, filename)
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -1298,7 +974,7 @@ def serve_map(filename):
 
 @flask_app.route("/<path:filename>")
 def serve_map_root(filename):
-    if not _is_allowed_map_filename(filename):
+    if not (MAP_FILE_PATTERN.match(filename) or PREVIEW_MAP_PATTERN.match(filename)):
         abort(404)
     resp = send_from_directory(MAPS_DIR, filename)
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -1467,7 +1143,7 @@ def register_or_get_user(user_id: int, now: datetime) -> tuple[bool, bool, bool,
     if row is None:
         return is_new_user, False, False, now
 
-    actual_paid_until = _parse_dt(row[0], now)
+    actual_paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
     is_active = int(row[1]) == 1
     is_time_valid = now < actual_paid_until
     return is_new_user, is_active, is_time_valid, actual_paid_until
@@ -1485,14 +1161,13 @@ def get_users_summary_and_page(
             SELECT
                 s.user_id,
                 s.is_active,
-                s.paid_until
+                s.paid_until,
+                COUNT(l.id) AS pin_count
             FROM subscriptions s
-            WHERE s.user_id > 0
-              AND s.user_id NOT IN (?, ?)
-              AND s.user_id < ?
+            LEFT JOIN locations l ON l.user_id = s.user_id
+            GROUP BY s.user_id, s.is_active, s.paid_until
             ORDER BY s.user_id ASC
-            """,
-            (PREMIUM_POOL_USER_ID, SUPER_POOL_USER_ID, DRAFT_TEMP_USER_BASE),
+            """
         )
         all_rows = cursor.fetchall()
     finally:
@@ -1505,13 +1180,16 @@ def get_users_summary_and_page(
     remaining_pins_all = 0
 
     parsed_rows: list[tuple[int, int, str, int]] = []
-    for uid_raw, active_raw, paid_until_str in all_rows:
+    for uid_raw, active_raw, paid_until_str, pins_raw in all_rows:
         uid = int(uid_raw)
         is_active = int(active_raw) == 1
-        pins, _, _ = get_user_location_stats(uid)
+        pins = int(pins_raw)
         remaining_pins_all += pins
 
-        paid_dt = _parse_dt(paid_until_str, now)
+        try:
+            paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            paid_dt = now
 
         if not is_active:
             pending_or_disabled_count += 1
@@ -1520,7 +1198,7 @@ def get_users_summary_and_page(
         else:
             active_count += 1
 
-        parsed_rows.append((uid, 1 if is_active else 0, str(paid_until_str or ""), pins))
+        parsed_rows.append((uid, 1 if is_active else 0, paid_until_str, pins))
 
     total_pages = max(1, (total_users + page_size - 1) // page_size)
     safe_page = min(page, total_pages)
@@ -1553,10 +1231,29 @@ def get_single_user_details(
             (target_user_id,),
         )
         sub_row = cursor.fetchone()
+
+        cursor.execute(
+            "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+            (target_user_id,),
+        )
+        remaining_pins = int(cursor.fetchone()[0])
+
+        cursor.execute(
+            """
+            SELECT latitude, longitude
+            FROM locations
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (target_user_id,),
+        )
+        loc_row = cursor.fetchone()
     finally:
         conn.close()
 
-    remaining_pins, last_lat, last_lon = get_user_location_stats(target_user_id)
+    last_lat = float(loc_row[0]) if loc_row else None
+    last_lon = float(loc_row[1]) if loc_row else None
 
     if sub_row is None:
         return False, 0, None, None, remaining_pins, last_lat, last_lon
@@ -1589,7 +1286,7 @@ def check_user_access(
     if row is None:
         return False, True, None
 
-    paid_until = _parse_dt(row[0], now)
+    paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
     is_active = int(row[1]) == 1
     if not is_active:
         return False, True, paid_until
@@ -1630,7 +1327,7 @@ def set_user_active_status(
                 )
                 paid_until = now
             else:
-                paid_until = _parse_dt(row[0], now)
+                paid_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
                 cursor.execute(
                     """
                     UPDATE subscriptions
@@ -1662,7 +1359,7 @@ def grant_subscription_days(target_user_id: int, days: int, now: datetime) -> da
                 base_time = now
                 started_at = now
             else:
-                current_until = _parse_dt(row[0], now)
+                current_until = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
                 base_time = current_until if current_until > now else now
                 started_at = None
 
@@ -1713,12 +1410,15 @@ def save_location_keep_history(
                 (user_id, lat, lon, timestamp_str, note),
             )
             location_id = int(cursor.lastrowid)
+            cursor.execute(
+                "SELECT COUNT(*) FROM locations WHERE user_id = ?",
+                (user_id,),
+            )
+            remaining_pins = int(cursor.fetchone()[0])
             conn.commit()
+            return location_id, remaining_pins
         finally:
             conn.close()
-
-    remaining_pins, _, _ = get_user_location_stats(user_id)
-    return location_id, remaining_pins
 
 
 def format_remaining_time(paid_until: datetime, now: datetime) -> str:
@@ -1729,10 +1429,6 @@ def format_remaining_time(paid_until: datetime, now: datetime) -> str:
     if remaining_days > 0:
         return f"{remaining_days} ថ្ងៃ {remaining_hours} ម៉ោង"
     return f"{remaining_hours} ម៉ោង"
-
-
-def get_admin_edit_map_url(target_user_id: int) -> str:
-    return f"{MAP_BASE_URL}/maps/map_admin_{target_user_id}.html?v={int(kh_now().timestamp())}"
 
 
 def build_admin_user_keyboard(target_user_id: int, is_active: bool) -> InlineKeyboardMarkup:
@@ -1819,7 +1515,7 @@ async def _send_approved_notification_to_user(
     rem, _, _ = get_user_location_stats(target_user_id)
     map_line = ""
     if rem > 0:
-        map_line = f"\n🗺️ ផែនទីរបស់អ្នក៖ {build_user_map_url(target_user_id)}"
+        map_line = f"\n🗺️ ផែនទីរបស់អ្នក៖ {MAP_BASE_URL}/maps/map_{target_user_id}.html"
 
     try:
         await context.bot.send_message(
@@ -1862,6 +1558,7 @@ async def _finalize_approve_user(
         f"• ជូនដំណឹងទៅ User៖ {notify_status}",
         parse_mode="HTML",
         reply_markup=build_admin_user_keyboard(target_user_id, True),
+        protect_content=True,
     )
 
 
@@ -1905,8 +1602,9 @@ async def check_and_send_expiry_reminders(context: ContextTypes.DEFAULT_TYPE | N
         uid = int(uid_raw)
         if reminded_for == paid_until_str:
             continue
-        paid_dt = _parse_dt(paid_until_str, now)
-        if not paid_until_str:
+        try:
+            paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
             continue
 
         if now < paid_dt <= window_end:
@@ -2015,9 +1713,7 @@ async def note_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     _pending_other_note.pop(user_id, None)
-    updated = update_pin_note_in_db(
-        location_id, user_id, fare_option, allow_any_user=(user_id == ADMIN_USER_ID)
-    )
+    updated = update_pin_note_in_db(location_id, user_id, fare_option)
     if not updated:
         await query.answer("រកមិនឃើញ Pin នេះទេ", show_alert=True)
         return
@@ -2026,7 +1722,7 @@ async def note_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     await query.answer(f"បានរក្សា Note: {fare_option}", show_alert=False)
 
     if query.message:
-        map_url = build_user_map_url(user_id)
+        map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
         await query.message.edit_text(
             f"✅ បានរក្សា Note របស់ Pin នេះ៖ <b>{fare_option}</b>\n"
             f"🗺️ មើលផែនទី៖ {map_url}",
@@ -2049,6 +1745,7 @@ async def text_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             if not text.isdigit() or int(text) <= 0:
                 await update.message.reply_text(
                     "⚠️ សូមវាយចំនួនថ្ងៃជាលេខវិជ្ជមាន (ឧទាហរណ៍៖ 3, 7, 15, 30)៖",
+                    protect_content=True,
                 )
                 return
 
@@ -2073,20 +1770,20 @@ async def text_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     _pending_other_note.pop(user_id, None)
-    updated = update_pin_note_in_db(
-        location_id, user_id, text, allow_any_user=(user_id == ADMIN_USER_ID)
-    )
+    updated = update_pin_note_in_db(location_id, user_id, text)
     if not updated:
         await update.message.reply_text(
             "⚠️ រកមិនឃើញ Pin ដើម្បីរក្សា Note ទេ។ សូមផ្ញើទីតាំងម្តងទៀត។",
+            protect_content=True,
         )
         return
 
     await rebuild_user_map(user_id)
-    map_url = build_user_map_url(user_id)
+    map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
     await update.message.reply_text(
         f"✅ បានរក្សា Note ចូល Pin រួចរាល់៖ {text}\n"
         f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
+        protect_content=True,
     )
 
 
@@ -2151,6 +1848,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             await query.message.reply_text(
                 f"✍️ សូមវាយចំនួនថ្ងៃ (ជាលេខ ឧទាហរណ៍ <code>15</code>) ដើម្បី Approve ឱ្យ User <code>{target_user_id}</code>៖",
                 parse_mode="HTML",
+                protect_content=True,
             )
     elif action == "add7":
         new_until = grant_subscription_days(target_user_id, 7, now)
@@ -2173,7 +1871,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             prepare_seed_draft, target_user_id, DEFAULT_SEED_PINS, PREMIUM_POOL_USER_ID
         )
         await rebuild_preview_map(target_user_id)
-        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html?v={int(now.timestamp())}"
+        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html"
         await query.answer(f"បានរៀបចំ {draft_cnt} Pin ក្នុង Preview", show_alert=False)
         await query.message.reply_text(
             f"🔍 <b>ផែនទីពិនិត្យ Premium Draft (≤5,000៛)</b>\n"
@@ -2183,13 +1881,14 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"បន្ទាប់ពីឆែករួច សូមចុច <b>✅ បញ្ជាក់បញ្ជូន Draft ទៅ User</b> (Pin ចាស់របស់ User មិនបាត់ទេ គ្រាន់តែបន្ថែមពីលើ)។",
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
         )
     elif action == "prevsup":
         draft_cnt = await asyncio.to_thread(
             prepare_seed_draft, target_user_id, SUPER_SEED_PINS, SUPER_POOL_USER_ID
         )
         await rebuild_preview_map(target_user_id)
-        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html?v={int(now.timestamp())}"
+        preview_url = f"{MAP_BASE_URL}/maps/map_preview_{target_user_id}.html"
         await query.answer(f"បានរៀបចំ {draft_cnt} Super Pin ក្នុង Preview", show_alert=False)
         await query.message.reply_text(
             f"🔍⭐ <b>ផែនទីពិនិត្យ Super Premium Draft (≥4,000៛)</b>\n"
@@ -2199,14 +1898,14 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"បន្ទាប់ពីឆែករួច សូមចុច <b>✅ បញ្ជាក់បញ្ជូន Draft ទៅ User</b> (Pin ចាស់របស់ User មិនបាត់ទេ គ្រាន់តែបន្ថែមពីលើ)។",
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
         )
     elif action == "confseed":
         new_until = grant_subscription_days(target_user_id, 30, now)
         added = await asyncio.to_thread(confirm_and_append_draft_to_user, target_user_id)
         await rebuild_user_map(target_user_id)
         rem, _, _ = get_user_location_stats(target_user_id)
-        map_url = build_user_map_url(target_user_id)
-        admin_edit_url = get_admin_edit_map_url(target_user_id)
+        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
 
         user_notified = False
         try:
@@ -2237,13 +1936,13 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"✅🎉 <b>បញ្ជាក់ និងបញ្ជូន Pin ទៅ User រួចរាល់!</b>\n"
             f"• User ID៖ <code>{target_user_id}</code>\n"
             f"• សុពលភាពដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
-            f"• Pin ដែលបន្ថែមថ្មី៖ <b>+{added} Pin</b>\n"
-            f"• Pin សរុបរបស់ User (តាម Map)៖ <b>{rem} Pin</b>\n"
-            f"• ជូនដំណឹងទៅ User៖ {notify_status}\n"
-            f"🗺️ ផែនទី User៖ {map_url}\n"
-            f"🛠️ ផែនទី Admin (កែ/លុបបានសេរី)៖ {admin_edit_url}",
+            f"• Pin ដែលបន្ថែមថ្មី (រក្សា Pin ចាស់របស់ User ដដែល)៖ <b>+{added} Pin</b>\n"
+            f"• Pin សរុបរបស់ User៖ <b>{rem} Pin</b>\n"
+            f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
+            f"🗺️ ផែនទីពិតរបស់ User៖ {map_url}",
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
         )
     elif action == "seed30":
         new_until = grant_subscription_days(target_user_id, 30, now)
@@ -2252,8 +1951,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
         await rebuild_user_map(target_user_id)
         rem, _, _ = get_user_location_stats(target_user_id)
-        map_url = build_user_map_url(target_user_id)
-        admin_edit_url = get_admin_edit_map_url(target_user_id)
+        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
 
         user_notified = False
         try:
@@ -2270,7 +1968,9 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             )
             user_notified = True
         except Exception as exc:
-            logger.warning("Could not notify seeded user %s: %s", target_user_id, exc)
+            logger.warning(
+                "Could not notify seeded user %s: %s", target_user_id, exc
+            )
 
         notify_status = (
             "បានផ្ញើសារជូន User រួច"
@@ -2284,11 +1984,11 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"• User ID៖ <code>{target_user_id}</code>\n"
             f"• សុពលភាពដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
             f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
-            f"• ជូនដំណឹងទៅ User៖ {notify_status}\n"
-            f"🗺️ ផែនទី User៖ {map_url}\n"
-            f"🛠️ ផែនទី Admin (កែ/លុបបានសេរី)៖ {admin_edit_url}",
+            f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
+            f"🗺️ ផែនទីរបស់ User៖ {map_url}",
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
         )
     elif action == "sseed30":
         new_until = grant_subscription_days(target_user_id, 30, now)
@@ -2297,8 +1997,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
         await rebuild_user_map(target_user_id)
         rem, _, _ = get_user_location_stats(target_user_id)
-        map_url = build_user_map_url(target_user_id)
-        admin_edit_url = get_admin_edit_map_url(target_user_id)
+        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
 
         user_notified = False
         try:
@@ -2315,7 +2014,9 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             )
             user_notified = True
         except Exception as exc:
-            logger.warning("Could not notify super-seeded user %s: %s", target_user_id, exc)
+            logger.warning(
+                "Could not notify super-seeded user %s: %s", target_user_id, exc
+            )
 
         notify_status = (
             "បានផ្ញើសារជូន User រួច"
@@ -2329,11 +2030,11 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"• User ID៖ <code>{target_user_id}</code>\n"
             f"• សុពលភាពដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
             f"• Super Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
-            f"• ជូនដំណឹងទៅ User៖ {notify_status}\n"
-            f"🗺️ ផែនទី User៖ {map_url}\n"
-            f"🛠️ ផែនទី Admin (កែ/លុបបានសេរី)៖ {admin_edit_url}",
+            f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
+            f"🗺️ ផែនទីរបស់ User៖ {map_url}",
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
         )
     elif action == "colstd":
         raw_total, saved_count = await asyncio.to_thread(
@@ -2345,7 +2046,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             PREMIUM_POOL_USER_ID,
         )
         await rebuild_user_map(PREMIUM_POOL_USER_ID)
-        pool_url = build_user_map_url(PREMIUM_POOL_USER_ID)
+        pool_url = f"{MAP_BASE_URL}/maps/map_{PREMIUM_POOL_USER_ID}.html"
         await query.answer(f"បាន Collect {saved_count} Pin (≤5,000៛)", show_alert=False)
         await query.message.reply_text(
             f"📦 <b>Collect Premium Pool (≤5,000៛) រួចរាល់</b>\n"
@@ -2354,6 +2055,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"🗺️ ផែនទីគំរូ៖ {pool_url}",
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
         )
     elif action == "colsup":
         raw_total, saved_count = await asyncio.to_thread(
@@ -2365,7 +2067,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             SUPER_POOL_USER_ID,
         )
         await rebuild_user_map(SUPER_POOL_USER_ID)
-        pool_url = build_user_map_url(SUPER_POOL_USER_ID)
+        pool_url = f"{MAP_BASE_URL}/maps/map_{SUPER_POOL_USER_ID}.html"
         await query.answer(f"បាន Collect {saved_count} Super Pin (≥4,000៛)", show_alert=False)
         await query.message.reply_text(
             f"📦⭐ <b>Collect Super Pool (≥4,000៛) រួចរាល់</b>\n"
@@ -2374,6 +2076,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"🗺️ ផែនទីគំរូ៖ {pool_url}",
             parse_mode="HTML",
             reply_markup=build_admin_user_keyboard(target_user_id, True),
+            protect_content=True,
         )
     elif action == "on":
         _, paid_until = set_user_active_status(target_user_id, True, now)
@@ -2394,12 +2097,10 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     elif action == "map":
         await rebuild_user_map(target_user_id)
         rem, _, _ = get_user_location_stats(target_user_id)
-        admin_edit_url = get_admin_edit_map_url(target_user_id)
         await query.answer("បាន Rebuild Map", show_alert=False)
         await query.message.reply_text(
-            f"🗺️ បានបង្កើត Map ថ្មីឱ្យ ID <code>{target_user_id}</code> (Pin ក្នុង Map៖ <b>{rem} Pin</b>)\n"
-            f"• ផែនទី User៖ {build_user_map_url(target_user_id)}\n"
-            f"• ផែនទី Admin (កែ/លុបបានសេរី)៖ {admin_edit_url}",
+            f"🗺️ បានបង្កើត Map ថ្មីឱ្យ ID <code>{target_user_id}</code> (Pin នៅសល់៖ <b>{rem} Pin</b>)\n"
+            f"{MAP_BASE_URL}/maps/map_{target_user_id}.html",
             parse_mode="HTML",
         )
     elif action == "clear":
@@ -2407,12 +2108,13 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         await rebuild_user_map(target_user_id)
         await query.answer(f"បានលុប {deleted} Pin", show_alert=False)
         await query.message.reply_text(
-            f"🗑️ បានលុប Pin ចំនួន <b>{deleted} Pin</b> របស់ ID <code>{target_user_id}</code> (Pin ក្នុង Map នៅសល់៖ <b>0 Pin</b>)",
+            f"🗑️ បានលុប Pin ចំនួន <b>{deleted} Pin</b> របស់ ID <code>{target_user_id}</code> (Pin នៅសល់៖ <b>0 Pin</b>)",
             parse_mode="HTML",
         )
 
 
 def _extract_broadcast_body(update: Update) -> str:
+    """ស្រង់សារពេញលេញបន្ទាប់ពី /broadcast ឬ /announce (រក្សាបន្ទាត់ថ្មីទាំងអស់)។"""
     if not update.message:
         return ""
     raw_text = update.message.text or update.message.caption or ""
@@ -2423,6 +2125,7 @@ def _extract_broadcast_body(update: Update) -> str:
 
 
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """រៀបចំសារដំណឹង ហើយបង្ហាញប៊ូតុងឱ្យ Admin ចុចផ្ញើទៅកាន់ Users ទាំងអស់។"""
     if not update.message or not update.effective_user:
         return
     if update.effective_user.id != ADMIN_USER_ID:
@@ -2436,6 +2139,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             "<u>ឧទាហរណ៍៖</u>\n"
             "<code>/broadcast ជូនដំណឹង៖ ប្រព័ន្ធនឹងធ្វើការ Update នៅម៉ោង 12:00 ថ្ងៃនេះ។</code>",
             parse_mode="HTML",
+            protect_content=True,
         )
         return
 
@@ -2443,6 +2147,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not user_ids:
         await update.message.reply_text(
             "⚠️ មិនទាន់មាន User ណាម្នាក់ក្នុង Database ដើម្បីផ្ញើសារដំណឹងទេ។",
+            protect_content=True,
         )
         return
 
@@ -2479,10 +2184,12 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"សូមចុចប៊ូតុងខាងក្រោមដើម្បីផ្ញើ៖",
         parse_mode="HTML",
         reply_markup=keyboard,
+        protect_content=True,
     )
 
 
 async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ដំណើរការផ្ញើសារជូនដំណឹងពិតប្រាកដពេល Admin ចុចប៊ូតុង។"""
     query = update.callback_query
     if not query or not query.from_user or not query.data:
         return
@@ -2508,6 +2215,13 @@ async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAU
     only_active = action == "send_active"
     user_ids = get_all_broadcast_user_ids(only_active=only_active)
     _pending_broadcast.pop(ADMIN_USER_ID, None)
+
+    logger.info(
+        "Starting broadcast (only_active=%s) to %s users: %s",
+        only_active,
+        len(user_ids),
+        user_ids,
+    )
 
     await query.answer("កំពុងចាប់ផ្តើមផ្ញើសារ...", show_alert=False)
     if query.message:
@@ -2540,6 +2254,7 @@ async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAU
                 protect_content=True,
             )
             success_ids.append(str(uid))
+            logger.info("Broadcast sent successfully to user_id=%s", uid)
             await asyncio.sleep(0.06)
         except Exception as exc:
             logger.warning("Broadcast failed for user_id=%s: %s", uid, exc)
@@ -2567,10 +2282,11 @@ async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAU
         try:
             await query.message.edit_text(result_text, parse_mode="HTML")
         except Exception:
-            await query.message.reply_text(result_text, parse_mode="HTML")
+            await query.message.reply_text(result_text, parse_mode="HTML", protect_content=True)
 
 
 async def send_to_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ផ្ញើសារដោយផ្ទាល់ទៅកាន់ User ID ជាក់លាក់មួយ (សម្រាប់ Admin តេស្ត ឬឆ្លើយតប)។"""
     if not update.message or not update.effective_user:
         return
     if update.effective_user.id != ADMIN_USER_ID:
@@ -2585,8 +2301,11 @@ async def send_to_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not match:
         await update.message.reply_text(
             "✉️ <b>របៀបផ្ញើសារទៅ User ជាក់លាក់៖</b>\n"
-            "<code>/send_to &lt;user_id&gt; &lt;សាររបស់អ្នក&gt;</code>",
+            "<code>/send_to &lt;user_id&gt; &lt;សាររបស់អ្នក&gt;</code>\n\n"
+            "<u>ឧទាហរណ៍៖</u>\n"
+            "<code>/send_to 9148789964 សួស្តី! នេះជាសារតេស្តពី Admin។</code>",
             parse_mode="HTML",
+            protect_content=True,
         )
         return
 
@@ -2596,6 +2315,7 @@ async def send_to_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(
             "⚠️ សូមវាយខ្លឹមសារសារបន្ទាប់ពី <code>user_id</code>។",
             parse_mode="HTML",
+            protect_content=True,
         )
         return
 
@@ -2618,6 +2338,7 @@ async def send_to_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(
             f"✅ បានផ្ញើសារទៅ User ID <code>{target_user_id}</code> ដោយជោគជ័យ។",
             parse_mode="HTML",
+            protect_content=True,
         )
     except Exception as exc:
         logger.warning("Direct /send_to failed for user_id=%s: %s", target_user_id, exc)
@@ -2625,67 +2346,8 @@ async def send_to_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"❌ ផ្ញើសារទៅ ID <code>{target_user_id}</code> មិនបានទេ។\n"
             f"• មូលហេតុ៖ <code>{html.escape(str(exc))}</code>",
             parse_mode="HTML",
+            protect_content=True,
         )
-
-
-async def admin_map_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
-        return
-    if update.effective_user.id != ADMIN_USER_ID:
-        return
-
-    args = context.args or []
-    if len(args) != 1:
-        await update.message.reply_text("របៀបប្រើ៖ /admin_map <user_id>")
-        return
-
-    try:
-        target_user_id = int(args[0])
-    except ValueError:
-        await update.message.reply_text("user_id ត្រូវជាលេខ។")
-        return
-
-    await rebuild_user_map(target_user_id)
-    rem, _, _ = get_user_location_stats(target_user_id)
-    admin_edit_url = get_admin_edit_map_url(target_user_id)
-    await update.message.reply_text(
-        f"🛠️ <b>ផែនទីគ្រប់គ្រងសម្រាប់ Admin (User ID: <code>{target_user_id}</code>)</b>\n"
-        f"• ចំនួន Pin ក្នុង Map បច្ចុប្បន្ន៖ <b>{rem} Pin</b>\n"
-        f"• Link សម្រាប់ Admin កែ Note និងលុប Pin បានសេរី៖\n{admin_edit_url}",
-        parse_mode="HTML",
-    )
-
-
-async def rebuild_all_maps_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
-        return
-    if update.effective_user.id != ADMIN_USER_ID:
-        return
-
-    user_ids = get_all_map_user_ids()
-    if not user_ids:
-        await update.message.reply_text("⚠️ មិនទាន់មាន User ណាម្នាក់ដើម្បី Rebuild Map ទេ។")
-        return
-
-    status_msg = await update.message.reply_text(
-        f"⏳ កំពុង Rebuild Map ឱ្យ User ចំនួន <b>{len(user_ids)} នាក់</b>...",
-        parse_mode="HTML",
-    )
-
-    rebuilt = 0
-    for uid in user_ids:
-        await rebuild_user_map(uid)
-        rebuilt += 1
-
-    done_text = (
-        f"✅ <b>Rebuild Map ឱ្យ Users ទាំងអស់រួចរាល់!</b>\n"
-        f"• បាន Update Map ចំនួន៖ <b>{rebuilt} / {len(user_ids)} នាក់</b>\n"
-        f"• ឥឡូវ Users អាចបើក Map ហើយលុប Pin របស់ពួកគេបានភ្លាមៗ។"
-    )
-    try:
-        await status_msg.edit_text(done_text, parse_mode="HTML")
-    except Exception:
-        await update.message.reply_text(done_text, parse_mode="HTML")
 
 
 async def collect_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2733,7 +2395,7 @@ async def collect_pins_command(update: Update, context: ContextTypes.DEFAULT_TYP
         target_pool_id,
     )
     await rebuild_user_map(target_pool_id)
-    pool_url = build_user_map_url(target_pool_id)
+    pool_url = f"{MAP_BASE_URL}/maps/map_{target_pool_id}.html"
 
     if min_fare is not None and max_fare is not None:
         fare_filter_text = f"{min_fare:,}៛ – {max_fare:,}៛"
@@ -2749,8 +2411,10 @@ async def collect_pins_command(update: Update, context: ContextTypes.DEFAULT_TYP
         f"• Pin ដើមដែលអានបាន៖ <b>{raw_total} Pin</b>\n"
         f"• Pin ដែលរក្សាទុកក្នុង Pool (កាត់ជាន់ &lt;{min_gap_m:g}m)៖ <b>{saved_count} Pin</b>\n"
         f"• តម្រងតម្លៃ Note៖ <b>{fare_filter_text}</b>\n"
-        f"🗺️ មើលផែនទីគំរូ៖ {pool_url}",
+        f"🗺️ មើលផែនទីគំរូ៖ {pool_url}\n\n"
+        f"ប្រើ <code>/seed_user &lt;user_id&gt; {'20 super' if target_pool_id == SUPER_POOL_USER_ID else '50'}</code> ដើម្បីផ្ទេរទៅអតិថិជន។",
         parse_mode="HTML",
+        protect_content=True,
     )
 
 
@@ -2764,13 +2428,14 @@ async def seed_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if len(args) < 1:
         await update.message.reply_text(
             "របៀបប្រើ៖ /seed_user <user_id> [ចំនួន Pin] [super]",
+            protect_content=True,
         )
         return
 
     try:
         target_user_id = int(args[0])
     except ValueError:
-        await update.message.reply_text("user_id ត្រូវជាលេខ។")
+        await update.message.reply_text("user_id ត្រូវជាលេខ។", protect_content=True)
         return
 
     use_super = any(a.strip().lower() in {"super", "super_premium", "sp"} for a in args[1:])
@@ -2794,16 +2459,17 @@ async def seed_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     added = await asyncio.to_thread(seed_pool_pins_to_user, target_user_id, pin_limit, pool_id)
     await rebuild_user_map(target_user_id)
     remaining_pins, _, _ = get_user_location_stats(target_user_id)
-    map_url = build_user_map_url(target_user_id)
+    map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
     pack_name = "Super Premium (≥4,000៛)" if use_super else "Premium ធម្មតា"
 
     await update.message.reply_text(
         f"🎁 <b>ផ្ទេរ Pin {pack_name} ទៅ ID <code>{target_user_id}</code> រួចរាល់</b>\n"
-        f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b>\n"
-        f"• Pin ក្នុង Map បច្ចុប្បន្ន៖ <b>{remaining_pins} Pin</b>\n"
+        f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (Pin ចាស់នៅដដែល)\n"
+        f"• Pin សរុបដែល User កំពុងមាន៖ <b>{remaining_pins} Pin</b>\n"
         f"🗺️ ផែនទីរបស់ User៖ {map_url}",
         parse_mode="HTML",
         reply_markup=build_admin_user_keyboard(target_user_id, True),
+        protect_content=True,
     )
 
 
@@ -2815,10 +2481,12 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     await update.message.reply_text(
         "⏳ កំពុងបង្កើត snapshot និងផ្ញើ DB backup ទៅ Telegram...",
+        protect_content=True,
     )
     ok, msg = await trigger_db_backup(reason="admin_command")
     await update.message.reply_text(
         f"✅ {msg}" if ok else f"❌ {msg}",
+        protect_content=True,
     )
 
 
@@ -2835,6 +2503,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         except ValueError:
             await update.message.reply_text(
                 "របៀបប្រើ៖ /users [ទំព័រ] (ឧទាហរណ៍៖ /users 1)",
+                protect_content=True,
             )
             return
 
@@ -2844,6 +2513,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if summary["total_users"] == 0:
         await update.message.reply_text(
             "មិនទាន់មាន User ណាម្នាក់បានចុះឈ្មោះក្នុងប្រព័ន្ធនៅឡើយទេ។",
+            protect_content=True,
         )
         return
 
@@ -2851,13 +2521,16 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "📋 បញ្ជី User ទាំងអស់ (MotoTrackKhmer)",
         f"• User សរុប៖ {summary['total_users']} នាក់",
         f"• 🟢 កំពុងដំណើរការ៖ {summary['active']} | 🟡 រង់ចាំ/បិទ៖ {summary['pending_or_disabled']} | 🔴 ផុតកំណត់៖ {summary['expired']}",
-        f"• 📍 Pin ដែលនៅសល់ក្នុង Map ទាំងអស់៖ {summary['remaining_pins']} Pin",
+        f"• 📍 Pin ដែលនៅសល់ទាំងអស់៖ {summary['remaining_pins']} Pin",
         f"• ទំព័រ៖ {summary['page']}/{total_pages}",
         "",
     ]
 
     for uid, is_active, paid_until_str, pin_count in page_rows:
-        paid_dt = _parse_dt(paid_until_str, now)
+        try:
+            paid_dt = datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            paid_dt = now
 
         if is_active != 1:
             badge = "🟡 Pending/Off"
@@ -2870,11 +2543,12 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"• ID <code>{uid}</code> | {badge} | ដល់ {paid_dt:%Y-%m-%d %H:%M} | 📍 នៅសល់ {pin_count} Pin"
         )
 
-    lines.append("\nប្រើ /user &lt;user_id&gt; ឬ /admin_map &lt;user_id&gt; ដើម្បីគ្រប់គ្រង។")
+    lines.append("\nប្រើ /user &lt;user_id&gt; ដើម្បីមើលព័ត៌មានលម្អិត និងប៊ូតុងគ្រប់គ្រង។")
 
     await update.message.reply_text(
         "\n".join(lines),
         parse_mode="HTML",
+        protect_content=True,
     )
 
 
@@ -2886,13 +2560,19 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     args = context.args or []
     if len(args) != 1:
-        await update.message.reply_text("របៀបប្រើ៖ /user <user_id>")
+        await update.message.reply_text(
+            "របៀបប្រើ៖ /user <user_id>",
+            protect_content=True,
+        )
         return
 
     try:
         target_user_id = int(args[0])
     except ValueError:
-        await update.message.reply_text("user_id ត្រូវជាលេខ។")
+        await update.message.reply_text(
+            "user_id ត្រូវជាលេខ។",
+            protect_content=True,
+        )
         return
 
     now = kh_now()
@@ -2905,10 +2585,15 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not exists and remaining_pins == 0 and draft_cnt == 0:
         await update.message.reply_text(
             f"រកមិនឃើញទិន្នន័យសម្រាប់ Account ID {target_user_id} ទេ។",
+            protect_content=True,
         )
         return
 
-    paid_dt = _parse_dt(paid_until_str, now)
+    paid_dt = (
+        datetime.strptime(paid_until_str, "%Y-%m-%d %H:%M:%S")
+        if paid_until_str
+        else now
+    )
     is_active = is_active_val == 1
 
     if not exists:
@@ -2922,9 +2607,8 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     map_line = ""
     if remaining_pins > 0 and last_lat is not None and last_lon is not None:
-        map_url = build_user_map_url(target_user_id)
-        admin_edit_url = get_admin_edit_map_url(target_user_id)
-        map_line = f"\n• ផែនទី User៖ {map_url}\n• ផែនទី Admin (កែ/លុបបានសេរី)៖ {admin_edit_url}"
+        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+        map_line = f"\n• ផែនទីចុងក្រោយ៖ {map_url}"
 
     coord_line = (
         f"{last_lat:.6f}, {last_lon:.6f}"
@@ -2937,12 +2621,13 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"• ស្ថានភាព៖ {status_text}\n"
         f"• ចាប់ផ្តើម៖ {started_at or 'មិនទាន់មាន'}\n"
         f"• ផុតកំណត់៖ {paid_dt:%Y-%m-%d %H:%M}\n"
-        f"• Pin ក្នុង Map ដែលនៅសល់៖ {remaining_pins} Pin\n"
+        f"• Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
         f"• 🔍 Draft រង់ចាំបញ្ជាក់៖ <b>{draft_cnt} Pin</b>\n"
         f"• 📦 Pool ស្តុក (≤5k / ≥4k)៖ <b>{std_pool_cnt} Pin</b> / <b>{sup_pool_cnt} Super Pin</b>\n"
         f"• កូអរដោនេចុងក្រោយ៖ {coord_line}{map_line}",
         parse_mode="HTML",
         reply_markup=build_admin_user_keyboard(target_user_id, is_active),
+        protect_content=True,
     )
 
 
@@ -2965,6 +2650,7 @@ async def clear_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         except ValueError:
             await update.message.reply_text(
                 "user_id ត្រូវជាលេខ។ ឧទាហរណ៍៖ /clear_pins 123456789",
+                protect_content=True,
             )
             return
     else:
@@ -2974,12 +2660,12 @@ async def clear_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     remaining_pins, _, _ = get_user_location_stats(target_user_id)
     await rebuild_user_map(target_user_id)
 
-    map_url = build_user_map_url(target_user_id)
+    map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
     await update.message.reply_text(
         f"🗑️ បានលុប Pin ចំនួន {deleted_count} Pin រួចរាល់ (សម្រាប់ ID {target_user_id})។\n"
-        f"📍 Pin ដែលនៅសល់ក្នុង Map បច្ចុប្បន្ន៖ {remaining_pins} Pin\n"
+        f"📍 Pin ដែលនៅសល់បច្ចុប្បន្ន៖ {remaining_pins} Pin\n"
         f"🗺️ ផែនទីត្រូវបាន Update តាម Pin ដែលនៅសល់៖ {map_url}",
-        protect_content=(sender_id != ADMIN_USER_ID),
+        protect_content=True,
     )
 
 
@@ -2991,19 +2677,20 @@ async def disable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     args = context.args or []
     if len(args) != 1:
-        await update.message.reply_text("របៀបប្រើ៖ /disable <user_id>")
+        await update.message.reply_text("របៀបប្រើ៖ /disable <user_id>", protect_content=True)
         return
 
     try:
         target_user_id = int(args[0])
     except ValueError:
-        await update.message.reply_text("user_id ត្រូវជាលេខ។")
+        await update.message.reply_text("user_id ត្រូវជាលេខ។", protect_content=True)
         return
 
     _, paid_until = set_user_active_status(target_user_id, active=False, now=kh_now())
     await update.message.reply_text(
         f"⛔ បានបិទ Account ID {target_user_id} រួចរាល់។\n"
         f"• ថ្ងៃផុតកំណត់ដែលរក្សាទុក៖ {paid_until:%Y-%m-%d %H:%M}",
+        protect_content=True,
     )
 
 
@@ -3015,19 +2702,20 @@ async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     args = context.args or []
     if len(args) != 1:
-        await update.message.reply_text("របៀបប្រើ៖ /enable <user_id>")
+        await update.message.reply_text("របៀបប្រើ៖ /enable <user_id>", protect_content=True)
         return
 
     try:
         target_user_id = int(args[0])
     except ValueError:
-        await update.message.reply_text("user_id ត្រូវជាលេខ។")
+        await update.message.reply_text("user_id ត្រូវជាលេខ។", protect_content=True)
         return
 
     _, paid_until = set_user_active_status(target_user_id, active=True, now=kh_now())
     await update.message.reply_text(
         f"✅ បានបើក Account ID {target_user_id} ឱ្យដំណើរការវិញរួចរាល់។\n"
         f"• សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M}",
+        protect_content=True,
     )
 
 
@@ -3050,7 +2738,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🆔 Account ID: {user_id}\n"
             f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin\n"
             f"⏳ សុពលភាព៖ {until_text}\n"
-            f"📍 Pin ដែលនៅសល់ក្នុង Map៖ {remaining_pins} Pin\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
             f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
             f"ដើម្បីបើកប្រើប្រាស់។",
             protect_content=True,
@@ -3064,7 +2752,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🟢 ស្ថានភាព៖ កំពុងដំណើរការ\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {rem_text}\n"
-            f"📍 Pin ដែលនៅសល់ក្នុង Map៖ {remaining_pins} Pin\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
             f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}",
             protect_content=True,
         )
@@ -3072,7 +2760,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text(
             f"🆔 Account ID: {user_id}\n"
             f"🔴 ស្ថានភាព៖ ផុតកំណត់នៅ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-            f"📍 Pin ដែលនៅសល់ក្នុង Map៖ {remaining_pins} Pin\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
             f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់។",
             protect_content=True,
         )
@@ -3095,7 +2783,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     map_line = ""
     if remaining_pins > 0 and last_lat is not None and last_lon is not None:
-        map_url = build_user_map_url(user_id)
+        map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
         map_line = f"\n🗺️ ផែនទីចុងក្រោយ៖ {map_url}"
 
     header = (
@@ -3112,7 +2800,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"🟢 ស្ថានភាព៖ បាន Approve និងកំពុងដំណើរការ។\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {remaining_text}\n"
-            f"📍 Pin ដែលនៅសល់ក្នុង Map៖ {remaining_pins} Pin{map_line}\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin{map_line}\n"
             f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}\n\n"
             f"សូមចុចប៊ូតុងខាងក្រោម ដើម្បីផ្ញើទីតាំង GPS។"
         )
@@ -3121,7 +2809,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"{header}\n\n"
             f"🆔 Account ID: {user_id}\n"
             f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin។\n"
-            f"📍 Pin ដែលនៅសល់ក្នុង Map៖ {remaining_pins} Pin{map_line}\n\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin{map_line}\n\n"
             f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
             f"ដើម្បីបើកសិទ្ធិប្រើប្រាស់។"
         )
@@ -3131,14 +2819,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"🆔 Account ID: {user_id}\n"
             f"🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។\n"
             f"📅 ផុតកំណត់នៅ៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-            f"📍 Pin ដែលនៅសល់ក្នុង Map៖ {remaining_pins} Pin{map_line}\n\n"
+            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin{map_line}\n\n"
             f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
         )
 
     await update.message.reply_text(
         message,
         reply_markup=keyboard,
-        protect_content=(user_id != ADMIN_USER_ID),
+        protect_content=True,
     )
 
     if is_new_user and user_id != ADMIN_USER_ID:
@@ -3159,14 +2847,14 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     args = context.args or []
     if len(args) != 2:
-        await update.message.reply_text("របៀបប្រើ៖ /approve <user_id> <days>")
+        await update.message.reply_text("របៀបប្រើ៖ /approve <user_id> <days>", protect_content=True)
         return
 
     try:
         target_user_id = int(args[0])
         days = int(args[1])
     except ValueError:
-        await update.message.reply_text("user_id និង days ត្រូវជាលេខ។")
+        await update.message.reply_text("user_id និង days ត្រូវជាលេខ។", protect_content=True)
         return
 
     await _finalize_approve_user(context, update.message, target_user_id, days)
@@ -3213,10 +2901,10 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await update.message.reply_photo(
                     photo=photo,
                     caption=message,
-                    protect_content=(user_id != ADMIN_USER_ID),
+                    protect_content=True,
                 )
         else:
-            await update.message.reply_text(message, protect_content=(user_id != ADMIN_USER_ID))
+            await update.message.reply_text(message, protect_content=True)
 
         if user_id != ADMIN_USER_ID:
             await notify_admin(
@@ -3231,21 +2919,21 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     location_id, remaining_pins = save_location_keep_history(user_id, lat, lon, now_str, note="")
     await rebuild_user_map(user_id)
 
-    map_url = build_user_map_url(user_id)
+    map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
     rem_text = format_remaining_time(paid_until, now)
 
     await update.message.reply_text(
-        f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ!📍 (Pin ដែលនៅសល់ក្នុង Map៖ {remaining_pins} Pin)\n"
+        f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ!📍 (Pin ដែលនៅសល់៖ {remaining_pins} Pin)\n"
         f"🕒 ម៉ោង៖ {now_str}\n"
         f"⏳ សុពលភាពនៅសល់៖ {rem_text}\n\n"
         f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
-        protect_content=(user_id != ADMIN_USER_ID),
+        protect_content=True,
     )
 
     await update.message.reply_text(
         "💵 ជ្រើសតម្លៃដែលអតិថិជនបានកក់ ដើម្បីរក្សាចូល Note Pin នេះ៖",
         reply_markup=build_fare_note_keyboard(location_id),
-        protect_content=(user_id != ADMIN_USER_ID),
+        protect_content=True,
     )
 
     await maybe_backup_after_location()
@@ -3282,8 +2970,6 @@ def main() -> None:
     application.add_handler(CommandHandler("disable", disable_command))
     application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CommandHandler("user", user_info_command))
-    application.add_handler(CommandHandler("admin_map", admin_map_command))
-    application.add_handler(CommandHandler("rebuild_all_maps", rebuild_all_maps_command))
     application.add_handler(CommandHandler("broadcast", broadcast_command))
     application.add_handler(CommandHandler("announce", broadcast_command))
     application.add_handler(CommandHandler("send_to", send_to_command))
