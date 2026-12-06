@@ -88,6 +88,7 @@ def _render_map_html(
     user_id: int | None = None,
     is_draft_preview: bool = False,
     real_user_id: int | None = None,
+    api_token: str = "",
     can_edit_note: bool = False,
     remaining_pins: int | None = None,
 ) -> str:
@@ -584,17 +585,35 @@ def _render_map_html(
       return intVal;
     }}
 
-    function resolveInitialUserId(fallbackUid, pts) {{
-      const q = new URLSearchParams(window.location.search).get("user_id");
-      if (q && /^\d+$/.test(q.trim())) {{
-        const parsedQueryUid = normalizeUserId(parseInt(q.trim(), 10));
-        if (parsedQueryUid > 0) return parsedQueryUid;
-      }}
-
+    function getMapIdFromPath() {{
       const m = window.location.pathname.match(/(?:map_(?:preview_|admin_)?|\/map\/)(\d+)(?:\.html)?$/);
       if (m) {{
         const parsedPathUid = normalizeUserId(parseInt(m[1], 10));
         if (parsedPathUid > 0) return parsedPathUid;
+      }}
+      return 0;
+    }}
+
+    function getCurrentMapUserId() {{
+      const pathUid = getMapIdFromPath();
+      if (pathUid > 0) return pathUid;
+      const normalizedTarget = normalizeUserId(TARGET_USER_ID);
+      return normalizedTarget > 0 ? normalizedTarget : null;
+    }}
+
+    function getCurrentMapId() {{
+      const pathUid = getMapIdFromPath();
+      return pathUid > 0 ? pathUid : null;
+    }}
+
+    function resolveInitialUserId(fallbackUid, pts) {{
+      const pathUid = getMapIdFromPath();
+      if (pathUid > 0) return pathUid;
+
+      const q = new URLSearchParams(window.location.search).get("user_id");
+      if (q && /^\d+$/.test(q.trim())) {{
+        const parsedQueryUid = normalizeUserId(parseInt(q.trim(), 10));
+        if (parsedQueryUid > 0) return parsedQueryUid;
       }}
 
       const normalizedFallback = normalizeUserId(fallbackUid);
@@ -612,10 +631,20 @@ def _render_map_html(
       return 0;
     }}
 
+    function resolveApiToken(injectedToken) {{
+      const params = new URLSearchParams(window.location.search);
+      const queryToken = String(
+        params.get("token") || params.get("map_token") || params.get("api_token") || ""
+      ).trim();
+      if (queryToken) return queryToken;
+      return String(injectedToken || "").trim();
+    }}
+
     const INITIAL_POINTS = {points_json};
     const TARGET_USER_ID = resolveInitialUserId({int(effective_target_uid)}, INITIAL_POINTS);
     const MAP_MODE = "{map_mode}";
     const CAN_EDIT_NOTE = {"true" if can_edit_note else "false"};
+    const API_TOKEN = resolveApiToken({json.dumps(api_token)});
 
     let allPoints = Array.isArray(INITIAL_POINTS) ? INITIAL_POINTS.slice() : [];
     let selectedDateFilter = "ALL";
@@ -1293,7 +1322,18 @@ def _render_map_html(
       showToast("បានទាញយក JSON");
     }}
 
+    function buildAuthHeaders() {{
+      const headers = {{ "Content-Type": "application/json" }};
+      if (API_TOKEN) {{
+        headers["X-Map-Token"] = API_TOKEN;
+        headers["Authorization"] = `Bearer ${{API_TOKEN}}`;
+      }}
+      return headers;
+    }}
+
     function resolveTargetUserIdForPin(pt) {{
+      const mapUid = getCurrentMapUserId();
+      if (mapUid && mapUid > 0) return mapUid;
       const fromTarget = normalizeUserId(TARGET_USER_ID);
       if (fromTarget > 0) return fromTarget;
       const fromPin = normalizeUserId(pt && pt.user_id);
@@ -1312,15 +1352,19 @@ def _render_map_html(
       const inp = document.getElementById("editNoteInput");
       const nextNote = inp ? inp.value.trim() : "";
       const uidToSend = resolveTargetUserIdForPin(pt);
+      const mapIdToSend = getCurrentMapId() || uidToSend;
 
       try {{
         const resp = await fetch("/api/update-pin-note", {{
           method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
+          headers: buildAuthHeaders(),
           body: JSON.stringify({{
             user_id: uidToSend,
+            map_id: mapIdToSend,
             pin_id: pt.id,
-            note: nextNote
+            note: nextNote,
+            token: API_TOKEN,
+            map_token: API_TOKEN
           }})
         }});
         const data = await resp.json().catch(() => ({{}}));
@@ -1350,6 +1394,7 @@ def _render_map_html(
       if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) return;
       const pt = points[selectedIdx];
       const uidToSend = resolveTargetUserIdForPin(pt);
+      const mapIdToSend = getCurrentMapId() || uidToSend;
 
       if (!uidToSend) {{
         showToast("មិនស្គាល់ User ID របស់ Pin ទេ");
@@ -1362,9 +1407,11 @@ def _render_map_html(
       try {{
         const resp = await fetch("/api/delete-pin", {{
           method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
+          headers: buildAuthHeaders(),
           body: JSON.stringify({{
             user_id: uidToSend,
+            map_id: mapIdToSend,
+            map_name: window.location.pathname.split("/").pop() || "",
             mode: MAP_MODE,
             id: pt.id,
             pin_id: pt.id,
@@ -1372,7 +1419,9 @@ def _render_map_html(
             lon: pt.lon,
             latitude: pt.lat,
             longitude: pt.lon,
-            timestamp: pt.timestamp
+            timestamp: pt.timestamp,
+            token: API_TOKEN,
+            map_token: API_TOKEN
           }})
         }});
         const data = await resp.json().catch(() => ({{}}));
@@ -1395,6 +1444,7 @@ def _render_map_html(
       if (allPoints.length === 0) return;
       if (!window.confirm("តើអ្នកចង់លុប Pin ទាំងអស់របស់ User (ពី DB) មែនទេ?")) return;
       const uidToSend = resolveTargetUserIdForPin(allPoints[0]);
+      const mapIdToSend = getCurrentMapId() || uidToSend;
 
       if (!uidToSend) {{
         showToast("មិនស្គាល់ User ID សម្រាប់លុប Pin ទេ");
@@ -1404,10 +1454,14 @@ def _render_map_html(
       try {{
         const resp = await fetch("/api/clear-pins", {{
           method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
+          headers: buildAuthHeaders(),
           body: JSON.stringify({{
             user_id: uidToSend,
-            mode: MAP_MODE
+            map_id: mapIdToSend,
+            map_name: window.location.pathname.split("/").pop() || "",
+            mode: MAP_MODE,
+            token: API_TOKEN,
+            map_token: API_TOKEN
           }})
         }});
         const data = await resp.json().catch(() => ({{}}));
@@ -1439,6 +1493,7 @@ def build_map(
     db_path: Path | str = DEFAULT_DB_PATH,
     output_path: Path | str | None = None,
     output_dir: Path | str = DEFAULT_MAPS_DIR,
+    api_token: str = "",
     can_edit_note: bool = False,
     remaining_pins: int | None = None,
     is_draft_preview: bool | None = None,
@@ -1477,6 +1532,7 @@ def build_map(
         user_id=user_id,
         is_draft_preview=draft_flag,
         real_user_id=resolved_real_uid,
+        api_token=api_token,
         can_edit_note=can_edit_note,
         remaining_pins=remaining_pins if remaining_pins is not None else len(points),
     )
