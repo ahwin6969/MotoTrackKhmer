@@ -2265,6 +2265,71 @@ async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAU
         await query.message.edit_text(result_text, parse_mode="HTML")
 
 
+async def send_to_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ផ្ញើសារដោយផ្ទាល់ទៅកាន់ User ID ជាក់លាក់មួយ (សម្រាប់ Admin តេស្ត ឬឆ្លើយតប)។"""
+    if not update.message or not update.effective_user:
+        return
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    raw_text = update.message.text or update.message.caption or ""
+    match = re.match(
+        r"^/send_to(?:@\w+)?\s+(-?\d+)\s+([\s\S]*)$",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if not match:
+        await update.message.reply_text(
+            "✉️ <b>របៀបផ្ញើសារទៅ User ជាក់លាក់៖</b>\n"
+            "<code>/send_to &lt;user_id&gt; &lt;សាររបស់អ្នក&gt;</code>\n\n"
+            "<u>ឧទាហរណ៍៖</u>\n"
+            "<code>/send_to 9148789964 សួស្តី! នេះជាសារតេស្តពី Admin។</code>",
+            parse_mode="HTML",
+            protect_content=True,
+        )
+        return
+
+    target_user_id = int(match.group(1))
+    body_text = match.group(2).strip()
+    if not body_text:
+        await update.message.reply_text(
+            "⚠️ សូមវាយខ្លឹមសារសារបន្ទាប់ពី <code>user_id</code>។",
+            parse_mode="HTML",
+            protect_content=True,
+        )
+        return
+
+    safe_body = html.escape(body_text)
+    direct_message = (
+        f"📩 <b>សារពី Admin (MotoTrackKhmer)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"{safe_body}\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"📞 ទាក់ទង Admin៖ {html.escape(ADMIN_USERNAME)}"
+    )
+
+    try:
+        await context.bot.send_message(
+            chat_id=target_user_id,
+            text=direct_message,
+            parse_mode="HTML",
+            protect_content=True,
+        )
+        await update.message.reply_text(
+            f"✅ បានផ្ញើសារទៅ User ID <code>{target_user_id}</code> ដោយជោគជ័យ។",
+            parse_mode="HTML",
+            protect_content=True,
+        )
+    except Exception as exc:
+        logger.warning("Direct /send_to failed for user_id=%s: %s", target_user_id, exc)
+        await update.message.reply_text(
+            f"❌ ផ្ញើសារទៅ ID <code>{target_user_id}</code> មិនបានទេ។\n"
+            f"• មូលហេតុ៖ <code>{html.escape(str(exc))}</code>",
+            parse_mode="HTML",
+            protect_content=True,
+        )
+
+
 async def collect_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
@@ -2887,6 +2952,7 @@ def main() -> None:
     application.add_handler(CommandHandler("user", user_info_command))
     application.add_handler(CommandHandler("broadcast", broadcast_command))
     application.add_handler(CommandHandler("announce", broadcast_command))
+    application.add_handler(CommandHandler("send_to", send_to_command))
     application.add_handler(CommandHandler("collect_pins", collect_pins_command))
     application.add_handler(CommandHandler("seed_user", seed_user_command))
     application.add_handler(CommandHandler("backup", backup_command))
