@@ -2216,12 +2216,22 @@ async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAU
     user_ids = get_all_broadcast_user_ids(only_active=only_active)
     _pending_broadcast.pop(ADMIN_USER_ID, None)
 
+    logger.info(
+        "Starting broadcast (only_active=%s) to %s users: %s",
+        only_active,
+        len(user_ids),
+        user_ids,
+    )
+
     await query.answer("កំពុងចាប់ផ្តើមផ្ញើសារ...", show_alert=False)
     if query.message:
-        await query.message.edit_text(
-            f"⏳ កំពុងផ្ញើសារជូនដំណឹងទៅកាន់ User ចំនួន <b>{len(user_ids)} នាក់</b>...",
-            parse_mode="HTML",
-        )
+        try:
+            await query.message.edit_text(
+                f"⏳ កំពុងផ្ញើសារជូនដំណឹងទៅកាន់ User ចំនួន <b>{len(user_ids)} នាក់</b>...",
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            logger.warning("Failed to update initial broadcast status message: %s", exc)
 
     safe_body = html.escape(body_text)
     announcement_message = (
@@ -2232,7 +2242,7 @@ async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAU
         f"📞 ទាក់ទង Admin៖ {html.escape(ADMIN_USERNAME)}"
     )
 
-    success_count = 0
+    success_ids: list[str] = []
     failed_ids: list[str] = []
 
     for uid in user_ids:
@@ -2243,26 +2253,36 @@ async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAU
                 parse_mode="HTML",
                 protect_content=True,
             )
-            success_count += 1
+            success_ids.append(str(uid))
+            logger.info("Broadcast sent successfully to user_id=%s", uid)
             await asyncio.sleep(0.06)
         except Exception as exc:
             logger.warning("Broadcast failed for user_id=%s: %s", uid, exc)
             failed_ids.append(str(uid))
 
+    success_summary = ""
+    if success_ids:
+        shown_ok = ", ".join(success_ids[:10])
+        extra_ok = f" (+{len(success_ids) - 10} ទៀត)" if len(success_ids) > 10 else ""
+        success_summary = f"\n• ID ដែលផ្ញើចូល៖ <code>{shown_ok}{extra_ok}</code>"
+
     failed_summary = ""
     if failed_ids:
         shown_failed = ", ".join(failed_ids[:10])
-        extra = f" (+{len(failed_ids) - 10} ទៀត)" if len(failed_ids) > 10 else ""
-        failed_summary = f"\n• ID ដែលផ្ញើមិនចូល (Block/មិនទាន់ Chat Bot)៖ <code>{shown_failed}{extra}</code>"
+        extra_fail = f" (+{len(failed_ids) - 10} ទៀត)" if len(failed_ids) > 10 else ""
+        failed_summary = f"\n• ID ដែលផ្ញើមិនចូល (Block/មិនទាន់ Chat Bot)៖ <code>{shown_failed}{extra_fail}</code>"
 
     result_text = (
         f"📢✅ <b>បានផ្ញើសារជូនដំណឹងរួចរាល់!</b>\n"
-        f"• ផ្ញើបានជោគជ័យ៖ <b>{success_count} / {len(user_ids)} នាក់</b>\n"
+        f"• ផ្ញើបានជោគជ័យ៖ <b>{len(success_ids)} / {len(user_ids)} នាក់</b>{success_summary}\n"
         f"• បរាជ័យ៖ <b>{len(failed_ids)} នាក់</b>{failed_summary}"
     )
 
     if query.message:
-        await query.message.edit_text(result_text, parse_mode="HTML")
+        try:
+            await query.message.edit_text(result_text, parse_mode="HTML")
+        except Exception:
+            await query.message.reply_text(result_text, parse_mode="HTML", protect_content=True)
 
 
 async def send_to_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
