@@ -88,20 +88,42 @@ def _render_map_html(
     user_id: int | None = None,
     is_draft_preview: bool = False,
     real_user_id: int | None = None,
+    api_token: str = "",
+    can_edit_note: bool = False,
+    remaining_pins: int | None = None,
 ) -> str:
     points_json = json.dumps(points, ensure_ascii=False)
     effective_target_uid = (
-        user_id
-        if user_id is not None
-        else (points[0]["user_id"] if points and points[0].get("user_id") is not None else 0)
+        real_user_id
+        if real_user_id is not None
+        else (
+            user_id
+            if user_id is not None
+            else (points[0]["user_id"] if points and points[0].get("user_id") is not None else 0)
+        )
     )
+    server_pin_count = int(remaining_pins) if remaining_pins is not None else len(points)
+    map_mode = "draft" if is_draft_preview else "live"
 
     if is_draft_preview and real_user_id is not None:
         title_text = html.escape(f"MotoTrackKhmer — Draft Preview ({real_user_id})")
+    elif can_edit_note and effective_target_uid:
+        title_text = html.escape(f"MotoTrackKhmer — Admin Map ({effective_target_uid})")
     elif user_id is not None:
         title_text = html.escape(f"MotoTrackKhmer — User {user_id}")
     else:
         title_text = "MotoTrackKhmer — Map"
+
+    edit_note_html = (
+        """
+        <div class="edit-note-row">
+          <input id="editNoteInput" class="note-input" type="text" maxlength="250" placeholder="កែ Note ឬ តម្លៃកក់ (ឧ. 4000៛)" />
+          <button class="btn-save-note" onclick="saveSelectedPinNote()">💾 រក្សា Note</button>
+        </div>
+        """
+        if can_edit_note
+        else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="km">
@@ -287,6 +309,29 @@ def _render_map_html(
       border-radius: 6px;
       font-weight: 700;
       margin: 2px 0 4px;
+    }}
+    .edit-note-row {{
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+    }}
+    .note-input {{
+      flex: 1;
+      padding: 7px 9px;
+      border-radius: 8px;
+      border: 1px solid #cbd5e1;
+      font-size: 12px;
+      color: #0f172a;
+    }}
+    .btn-save-note {{
+      background: #0f766e;
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
     }}
     .dir-card {{
       margin-top: 10px;
@@ -488,6 +533,7 @@ def _render_map_html(
     <select id="pinSeqSelect" class="seq-select" onchange="onPinSeqChange()"></select>
 
     <div class="detail-box" id="pinDetailBox"></div>
+    {edit_note_html}
 
     <div class="dir-card">
       <div class="dir-hint">ចុច «Directions» ដើម្បីគូសផ្លូវតាមថ្នល់លើ Map ពីទីតាំងអ្នកទៅ Pin ឬចុច «Google Maps»។</div>
@@ -508,7 +554,7 @@ def _render_map_html(
 
     <button class="btn-clear-db" onclick="clearAllPins()">🧹 លុប Pin ទាំងអស់របស់ User (ពី DB)</button>
 
-    <div class="db-footer">Pin ក្នុង DB សរុប៖ <span id="dbRemCount">0</span> Pin</div>
+    <div class="db-footer">Pin ក្នុង Map សរុប៖ <span id="dbRemCount">{server_pin_count}</span> Pin</div>
   </div>
 
   <div class="legend-card">
@@ -538,7 +584,7 @@ def _render_map_html(
         if (q && /^\d+$/.test(q)) {{
           uid = parseInt(q, 10);
         }} else {{
-          const m = window.location.pathname.match(/(?:map_(?:preview_)?|\/map\/)(\d+)(?:\.html)?$/);
+          const m = window.location.pathname.match(/(?:map_(?:preview_|admin_)?|\/map\/)(\d+)(?:\.html)?$/);
           if (m) uid = parseInt(m[1], 10);
         }}
       }}
@@ -550,106 +596,11 @@ def _render_map_html(
 
     const INITIAL_POINTS = {points_json};
     const TARGET_USER_ID = resolveInitialUserId({int(effective_target_uid)}, INITIAL_POINTS);
-    const MAP_MODE = "live";
-    const DELETED_STORAGE_KEY = `mototrack_deleted_pins_v3_${{TARGET_USER_ID || "all"}}`;
-    const CLEARED_ALL_KEY = `mototrack_cleared_all_v3_${{TARGET_USER_ID || "all"}}`;
+    const MAP_MODE = "{map_mode}";
+    const CAN_EDIT_NOTE = {"true" if can_edit_note else "false"};
+    const API_TOKEN = new URLSearchParams(window.location.search).get("token") || {json.dumps(api_token)};
 
-    function getPinSignatures(pt) {{
-      const latPart = pt && typeof pt.lat === "number" ? pt.lat.toFixed(6) : String((pt && pt.lat) || "");
-      const lonPart = pt && typeof pt.lon === "number" ? pt.lon.toFixed(6) : String((pt && pt.lon) || "");
-      const tsPart = String((pt && pt.timestamp) || "").trim();
-      const notePart = String((pt && pt.note) || "").trim();
-      const idPart = pt && pt.id !== null && pt.id !== undefined ? String(pt.id) : "";
-
-      const sigs = [];
-      if (idPart) sigs.push(`id:${{idPart}}`);
-      if (latPart || lonPart || tsPart) {{
-        sigs.push(`coord_ts:${{latPart}},${{lonPart}}|${{tsPart}}`);
-      }}
-      if (latPart || lonPart || notePart) {{
-        sigs.push(`coord_note:${{latPart}},${{lonPart}}|${{notePart}}`);
-      }}
-      return sigs;
-    }}
-
-    function readStorageItem(key) {{
-      try {{
-        return localStorage.getItem(key) || sessionStorage.getItem(key);
-      }} catch (_) {{
-        try {{
-          return sessionStorage.getItem(key);
-        }} catch (__) {{
-          return null;
-        }}
-      }}
-    }}
-
-    function writeStorageItem(key, value) {{
-      try {{
-        localStorage.setItem(key, value);
-      }} catch (_) {{}}
-      try {{
-        sessionStorage.setItem(key, value);
-      }} catch (_) {{}}
-    }}
-
-    function removeStorageItem(key) {{
-      try {{
-        localStorage.removeItem(key);
-      }} catch (_) {{}}
-      try {{
-        sessionStorage.removeItem(key);
-      }} catch (_) {{}}
-    }}
-
-    function loadDeletedPinSet() {{
-      try {{
-        const raw = readStorageItem(DELETED_STORAGE_KEY);
-        const arr = raw ? JSON.parse(raw) : [];
-        return new Set(Array.isArray(arr) ? arr : []);
-      }} catch (_) {{
-        return new Set();
-      }}
-    }}
-
-    function saveDeletedPinForPoint(pt) {{
-      const set = loadDeletedPinSet();
-      getPinSignatures(pt).forEach((s) => set.add(s));
-      writeStorageItem(DELETED_STORAGE_KEY, JSON.stringify(Array.from(set)));
-    }}
-
-    function isPointDeleted(pt, deletedSet) {{
-      const sigs = getPinSignatures(pt);
-      return sigs.some((s) => deletedSet.has(s));
-    }}
-
-    function isClearedAllActive() {{
-      return readStorageItem(CLEARED_ALL_KEY) === "1";
-    }}
-
-    function setClearedAllActive(val) {{
-      if (val) {{
-        writeStorageItem(CLEARED_ALL_KEY, "1");
-        removeStorageItem(DELETED_STORAGE_KEY);
-      }} else {{
-        removeStorageItem(CLEARED_ALL_KEY);
-      }}
-    }}
-
-    function filterOutDeletedPins(pts) {{
-      if (!Array.isArray(pts) || pts.length === 0) return [];
-      const deletedSet = loadDeletedPinSet();
-      const clearedAll = isClearedAllActive();
-      const filtered = [];
-      pts.forEach((pt) => {{
-        if (isPointDeleted(pt, deletedSet)) return;
-        if (clearedAll && (!pt.id || Number(pt.id) <= 0)) return;
-        filtered.push(pt);
-      }});
-      return filtered;
-    }}
-
-    let allPoints = filterOutDeletedPins(INITIAL_POINTS);
+    let allPoints = Array.isArray(INITIAL_POINTS) ? INITIAL_POINTS.slice() : [];
     let selectedDateFilter = "ALL";
     let selectedIdx = Math.max(0, allPoints.length - 1);
     let myLatLng = null;
@@ -1079,6 +1030,14 @@ def _render_map_html(
       sel.value = String(selectedIdx);
     }}
 
+    function syncNoteInput(pt) {{
+      if (!CAN_EDIT_NOTE) return;
+      const inp = document.getElementById("editNoteInput");
+      if (inp) {{
+        inp.value = pt ? String(pt.note || "") : "";
+      }}
+    }}
+
     function renderDetail() {{
       const points = getFilteredPoints();
       document.getElementById("remCount").textContent = String(points.length);
@@ -1091,10 +1050,13 @@ def _render_map_html(
       if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) {{
         box.innerHTML = `<div>មិនមាន Pin ដែលត្រូវបង្ហាញទេ។</div>`;
         gLink.href = "#";
+        syncNoteInput(null);
         return;
       }}
 
       const pt = points[selectedIdx];
+      syncNoteInput(pt);
+
       let cumFare = 0;
       for (let i = 0; i <= selectedIdx; i++) {{
         const f = extractFare(points[i].note);
@@ -1111,7 +1073,7 @@ def _render_map_html(
         : "មិនទាន់កំណត់ទីតាំងខ្ញុំ";
 
       box.innerHTML =
-        `<div>លំដាប់ Pin៖ #${{selectedIdx + 1}} / ${{points.length}} (នៅសល់៖ ${{points.length}} Pin)</div>` +
+        `<div>លំដាប់ Pin៖ #${{selectedIdx + 1}} / ${{points.length}} (នៅសល់ក្នុង Map៖ ${{points.length}} Pin)</div>` +
         noteBadge +
         `<div>បូកដល់ Pin #${{selectedIdx + 1}}៖ ${{cumFare.toLocaleString()}}៛</div>` +
         `<div>ថ្ងៃបរិច្ឆេទ៖ ${{escapeHtml(formatDateOnlyUtc7(pt.timestamp))}} · ម៉ោង៖ ${{escapeHtml(formatTimeOnlyUtc7(pt.timestamp))}}</div>` +
@@ -1193,9 +1155,7 @@ def _render_map_html(
         const seg = await fetchOsrmSegment(myLatLng, [pt.lat, pt.lon]);
         if (seg.coords.length > 0) coords = seg.coords;
         if (seg.distanceMeters > 0) distMeters = seg.distanceMeters;
-      }} catch (_) {{
-        // Fallback ទៅខ្សែត្រង់ប្រសិនបើ OSRM មិនឆ្លើយតប
-      }}
+      }} catch (_) {{}}
 
       if (currentSeq !== dirRenderSeq || !showDirectionOnMap) return;
 
@@ -1316,10 +1276,46 @@ def _render_map_html(
       showToast("បានទាញយក JSON");
     }}
 
+    async function saveSelectedPinNote() {{
+      if (!CAN_EDIT_NOTE) {{
+        showToast("សម្រាប់ Admin ប៉ុណ្ណោះ");
+        return;
+      }}
+      const points = getFilteredPoints();
+      if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) return;
+      const pt = points[selectedIdx];
+      const inp = document.getElementById("editNoteInput");
+      const nextNote = inp ? inp.value.trim() : "";
+
+      try {{
+        const resp = await fetch("/api/update-pin-note", {{
+          method: "POST",
+          headers: {{
+            "Content-Type": "application/json",
+            "X-Map-Token": API_TOKEN
+          }},
+          body: JSON.stringify({{
+            user_id: TARGET_USER_ID,
+            pin_id: pt.id,
+            note: nextNote,
+            token: API_TOKEN
+          }})
+        }});
+        const data = await resp.json().catch(() => ({{}}));
+        if (resp.ok && data.ok) {{
+          pt.note = data.note ?? nextNote;
+          renderMap(false, true);
+          showToast(data.message || "បានរក្សា Note");
+        }} else {{
+          showToast(data.error || data.message || "មិនអាចកែ Note បានទេ");
+        }}
+      }} catch (_) {{
+        showToast("មានបញ្ហាបណ្ដាញពេលរក្សា Note");
+      }}
+    }}
+
     function removePinFromLocalState(targetPt) {{
-      saveDeletedPinForPoint(targetPt);
-      const deletedSet = loadDeletedPinSet();
-      allPoints = allPoints.filter((item) => item !== targetPt && !isPointDeleted(item, deletedSet));
+      allPoints = allPoints.filter((item) => item !== targetPt);
       selectedIdx = Math.max(0, Math.min(selectedIdx, allPoints.length - 1));
       if (allPoints.length === 0) {{
         cancelDirections(true);
@@ -1341,7 +1337,10 @@ def _render_map_html(
       try {{
         const resp = await fetch("/api/delete-pin", {{
           method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
+          headers: {{
+            "Content-Type": "application/json",
+            "X-Map-Token": API_TOKEN
+          }},
           body: JSON.stringify({{
             user_id: uidToSend,
             mode: MAP_MODE,
@@ -1351,16 +1350,16 @@ def _render_map_html(
             lon: pt.lon,
             latitude: pt.lat,
             longitude: pt.lon,
-            timestamp: pt.timestamp
+            timestamp: pt.timestamp,
+            token: API_TOKEN
           }})
         }});
         const data = await resp.json().catch(() => ({{}}));
         const msgText = String(data.message || data.error || "");
-        const isNotFound = /not found|រកមិនឃើញ/i.test(msgText);
 
-        if ((resp.ok && data.ok) || isNotFound) {{
+        if (resp.ok && data.ok) {{
           removePinFromLocalState(pt);
-          showToast(isNotFound ? "បានដក Pin ចេញពីផែនទី" : (data.message || "បានលុប Pin"));
+          showToast(data.message || "បានលុប Pin");
         }} else {{
           if (btn) btn.disabled = false;
           showToast(msgText || "មិនអាចលុប Pin បានទេ");
@@ -1380,21 +1379,26 @@ def _render_map_html(
       }}
       const resp = await fetch("/api/clear-pins", {{
         method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
+        headers: {{
+          "Content-Type": "application/json",
+          "X-Map-Token": API_TOKEN
+        }},
         body: JSON.stringify({{
           user_id: uidToSend,
-          mode: MAP_MODE
+          mode: MAP_MODE,
+          token: API_TOKEN
         }})
       }});
       const data = await resp.json().catch(() => ({{}}));
       if (resp.ok && data.ok) {{
-        setClearedAllActive(true);
         allPoints = [];
         selectedIdx = 0;
         selectedDateFilter = "ALL";
         cancelDirections(true);
         renderMap(false, false);
         showToast(data.message || "បានលុប Pin ទាំងអស់");
+      }} else {{
+        showToast(data.error || data.message || "មិនអាចលុប Pin ទាំងអស់បានទេ");
       }}
     }}
 
@@ -1411,6 +1415,11 @@ def build_map(
     db_path: Path | str = DEFAULT_DB_PATH,
     output_path: Path | str | None = None,
     output_dir: Path | str = DEFAULT_MAPS_DIR,
+    api_token: str = "",
+    can_edit_note: bool = False,
+    remaining_pins: int | None = None,
+    is_draft_preview: bool | None = None,
+    real_user_id: int | None = None,
 ) -> Path:
     db_file = Path(db_path)
     maps_dir = Path(output_dir)
@@ -1425,18 +1434,29 @@ def build_map(
         out_file = maps_dir / "map_all.html"
 
     points = _load_locations_from_db(user_id=user_id, db_path=db_file)
-    is_draft_preview = (
-        user_id is not None and int(user_id) >= DRAFT_TEMP_USER_BASE
+    draft_flag = (
+        bool(is_draft_preview)
+        if is_draft_preview is not None
+        else (user_id is not None and int(user_id) >= DRAFT_TEMP_USER_BASE)
     )
-    real_user_id = (
-        int(user_id) - DRAFT_TEMP_USER_BASE if is_draft_preview and user_id is not None else None
+    resolved_real_uid = (
+        int(real_user_id)
+        if real_user_id is not None
+        else (
+            int(user_id) - DRAFT_TEMP_USER_BASE
+            if draft_flag and user_id is not None
+            else (int(user_id) if user_id is not None else None)
+        )
     )
 
     html_content = _render_map_html(
         points=points,
         user_id=user_id,
-        is_draft_preview=is_draft_preview,
-        real_user_id=real_user_id,
+        is_draft_preview=draft_flag,
+        real_user_id=resolved_real_uid,
+        api_token=api_token,
+        can_edit_note=can_edit_note,
+        remaining_pins=remaining_pins if remaining_pins is not None else len(points),
     )
     out_file.write_text(html_content, encoding="utf-8")
     return out_file
