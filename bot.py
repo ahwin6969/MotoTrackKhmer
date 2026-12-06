@@ -833,6 +833,20 @@ def seed_pool_pins_to_user(
             conn.close()
 
 
+def send_telegram_message_async(chat_id: int, text: str, parse_mode: str = "HTML") -> None:
+    """ជំនួយក្នុងការផ្ញើសារ Telegram ចេញពី Flask Thread ទៅកាន់ User/Admin"""
+    if _bot_app and _bot_loop and not _bot_loop.is_closed():
+        asyncio.run_coroutine_threadsafe(
+            _bot_app.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=parse_mode,
+                protect_content=True,
+            ),
+            _bot_loop,
+        )
+
+
 @flask_app.route("/")
 def home():
     return "MotoTrackKhmer Bot & Web Service is running!"
@@ -908,6 +922,15 @@ def api_delete_pin():
 
     if deleted:
         rebuild_user_map_sync(target_user_id)
+        map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+
+        # 🔔 ផ្ញើសារជូនដំណឹងទៅ User ក្នុង Telegram ភ្លាមៗពេលមានការលុប Pin តាម Web Map
+        msg_user = (
+            f"🗑️ <b>បានលុប 1 Pin ចេញពីផែនទីតាម Web Map រួចរាល់!</b>\n"
+            f"📍 Pin ដែលនៅសល់បច្ចុប្បន្ន៖ <b>{remaining_pins} Pin</b>\n"
+            f"🗺️ មើលផែនទីបច្ចុប្បន្ន៖ {map_url}"
+        )
+        send_telegram_message_async(target_user_id, msg_user)
 
     return jsonify(
         {
@@ -951,6 +974,15 @@ def api_clear_pins():
 
     deleted_count = delete_user_pins(target_user_id)
     rebuild_user_map_sync(target_user_id)
+    map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
+
+    # 🔔 ផ្ញើសារជូនដំណឹងទៅ User ក្នុង Telegram ភ្លាមៗពេលមានការលុប Pin ទាំងអស់តាម Web Map
+    msg_user = (
+        f"🗑️ <b>បានលុប Pin ទាំងអស់ ({deleted_count} Pin) តាម Web Map រួចរាល់!</b>\n"
+        f"📍 Pin ដែលនៅសល់៖ <b>0 Pin</b>\n"
+        f"🗺️ មើលផែនទី៖ {map_url}"
+    )
+    send_telegram_message_async(target_user_id, msg_user)
 
     return jsonify(
         {
