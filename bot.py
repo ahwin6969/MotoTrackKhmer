@@ -542,8 +542,8 @@ def delete_single_pin_from_db(
                         WHERE id = (
                             SELECT id FROM locations
                             WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                               AND timestamp = ?
                             ORDER BY id DESC
                             LIMIT 1
@@ -560,8 +560,8 @@ def delete_single_pin_from_db(
                         WHERE id = (
                             SELECT id FROM locations
                             WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                             ORDER BY id DESC
                             LIMIT 1
                         )
@@ -941,26 +941,12 @@ def _pin_belongs_to_user(
                 if cursor.fetchone():
                     return True
             if lat is not None and lon is not None:
-                if timestamp_str:
-                    cursor.execute(
-                        """
-                        SELECT 1 FROM seed_drafts
-                        WHERE target_user_id = ?
-                          AND ABS(latitude - ?) < 1e-6
-                          AND ABS(longitude - ?) < 1e-6
-                          AND timestamp = ?
-                        LIMIT 1
-                        """,
-                        (user_id, lat, lon, timestamp_str),
-                    )
-                    if cursor.fetchone():
-                        return True
                 cursor.execute(
                     """
                     SELECT 1 FROM seed_drafts
                     WHERE target_user_id = ?
-                      AND ABS(latitude - ?) < 1e-6
-                      AND ABS(longitude - ?) < 1e-6
+                      AND ABS(latitude - ?) < 1e-4
+                      AND ABS(longitude - ?) < 1e-4
                     LIMIT 1
                     """,
                     (user_id, lat, lon),
@@ -976,33 +962,21 @@ def _pin_belongs_to_user(
             )
             if cursor.fetchone():
                 return True
+
         if lat is not None and lon is not None:
-            if timestamp_str:
-                cursor.execute(
-                    """
-                    SELECT 1 FROM locations
-                    WHERE user_id = ?
-                      AND ABS(latitude - ?) < 1e-6
-                      AND ABS(longitude - ?) < 1e-6
-                      AND timestamp = ?
-                    LIMIT 1
-                    """,
-                    (user_id, lat, lon, timestamp_str),
-                )
-                if cursor.fetchone():
-                    return True
             cursor.execute(
                 """
                 SELECT 1 FROM locations
                 WHERE user_id = ?
-                  AND ABS(latitude - ?) < 1e-6
-                  AND ABS(longitude - ?) < 1e-6
+                  AND ABS(latitude - ?) < 1e-4
+                  AND ABS(longitude - ?) < 1e-4
                 LIMIT 1
                 """,
                 (user_id, lat, lon),
             )
             if cursor.fetchone():
                 return True
+
         return False
     finally:
         conn.close()
@@ -1056,12 +1030,22 @@ def api_delete_pin():
 
     ts_clean = str(timestamp_str).strip() if timestamp_str else None
 
-    if mode == "draft":
-        if not _pin_belongs_to_user(
-            real_target_id, pin_id=pin_id, lat=lat, lon=lon, timestamp_str=ts_clean, is_draft=True
-        ):
-            return jsonify({"ok": False, "error": "pin does not belong to this map user"}), 403
+    if not _pin_belongs_to_user(
+        real_target_id,
+        pin_id=pin_id,
+        lat=lat,
+        lon=lon,
+        timestamp_str=ts_clean,
+        is_draft=(mode == "draft"),
+    ):
+        return jsonify(
+            {
+                "ok": False,
+                "error": f"Pin នេះមិនមែនជារបស់ User {real_target_id} ទេ",
+            }
+        ), 403
 
+    if mode == "draft":
         deleted, remaining_draft = delete_draft_pin_from_db(
             target_user_id=real_target_id,
             pin_id=pin_id,
@@ -1082,11 +1066,6 @@ def api_delete_pin():
                 else "រកមិនឃើញ Pin ក្នុង Draft ទេ",
             }
         ), (200 if deleted else 404)
-
-    if not _pin_belongs_to_user(
-        real_target_id, pin_id=pin_id, lat=lat, lon=lon, timestamp_str=ts_clean, is_draft=False
-    ):
-        return jsonify({"ok": False, "error": "pin does not belong to this map user"}), 403
 
     deleted, remaining_pins = delete_single_pin_from_db(
         user_id=real_target_id,
