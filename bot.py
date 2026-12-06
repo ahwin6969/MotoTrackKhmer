@@ -1,6 +1,4 @@
 import asyncio
-import hashlib
-import hmac
 import html
 import logging
 from math import atan2, cos, radians, sin, sqrt
@@ -10,7 +8,6 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 from telegram import (
@@ -41,14 +38,7 @@ except Exception as exc:
     restore_latest_db_from_telegram = None
     logging.getLogger("MotoTrackKhmer").warning("db_backup import issue: %s", exc)
 
-try:
-    from map import build_map
-except Exception:
-    try:
-        from export_map import build_map
-    except Exception as exc:
-        build_map = None
-        logging.getLogger("MotoTrackKhmer").warning("map/export_map import issue: %s", exc)
+from export_map import build_map
 
 logging.basicConfig(
     level=logging.INFO,
@@ -96,12 +86,6 @@ AUTO_RESTORE_ON_START = os.environ.get("AUTO_RESTORE_ON_START", "1").strip().low
     "on",
 }
 
-MAP_API_SECRET = (
-    os.environ.get("MAP_API_SECRET")
-    or os.environ.get("BOT_TOKEN")
-    or "mototrack-khmer-secret-key"
-).encode("utf-8")
-
 _backup_lock = asyncio.Lock()
 _map_lock = asyncio.Lock()
 _db_write_lock = threading.Lock()
@@ -135,36 +119,11 @@ def _parse_dt(value: str | None, fallback: datetime) -> datetime:
     return fallback
 
 
-def generate_map_token(owner_user_id: int, role: str = "user") -> str:
-    payload = f"{role}:{int(owner_user_id)}".encode("utf-8")
-    return hmac.new(MAP_API_SECRET, payload, hashlib.sha256).hexdigest()[:24]
-
-
-def verify_map_request_auth(
-    target_user_id: int,
-    token: str | None,
-) -> tuple[bool, bool]:
-    clean_tok = str(token or "").strip()
-    if not clean_tok:
-        return False, False
-
-    expected_admin = generate_map_token(ADMIN_USER_ID, role="admin")
-    if hmac.compare_digest(clean_tok, expected_admin):
-        return True, True
-
-    expected_user = generate_map_token(target_user_id, role="user")
-    if hmac.compare_digest(clean_tok, expected_user):
-        return True, False
-
-    return False, False
-
-
 def build_user_map_url(user_id: int, cache_bust: bool = True) -> str:
-    user_tok = generate_map_token(user_id, role="user")
-    params = {"token": user_tok}
+    base = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
     if cache_bust:
-        params["v"] = str(int(kh_now().timestamp()))
-    return f"{MAP_BASE_URL}/maps/map_{user_id}.html?{urlencode(params)}"
+        return f"{base}?v={int(kh_now().timestamp())}"
+    return base
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -639,21 +598,17 @@ def _call_build_map_with_extra(
     *,
     user_id: int | None,
     output_path: Path,
-    api_token: str,
     can_edit_note: bool,
     remaining_pins: int,
     is_draft_preview: bool = False,
     real_user_id: int | None = None,
 ) -> None:
-    if build_map is None:
-        return
     try:
         build_map(
             user_id=user_id,
             db_path=DB_PATH,
             output_path=output_path,
             output_dir=MAPS_DIR,
-            api_token=api_token,
             can_edit_note=can_edit_note,
             remaining_pins=remaining_pins,
             is_draft_preview=is_draft_preview,
@@ -669,9 +624,6 @@ def _call_build_map_with_extra(
 
 
 def rebuild_user_map_sync(user_id: int) -> None:
-    if build_map is None:
-        logger.error("build_map is not available; cannot rebuild map for user %s", user_id)
-        return
     try:
         MAPS_DIR.mkdir(parents=True, exist_ok=True)
         rem_pins, _, _ = get_user_location_stats(user_id)
@@ -680,7 +632,6 @@ def rebuild_user_map_sync(user_id: int) -> None:
         _call_build_map_with_extra(
             user_id=user_id,
             output_path=user_map_file,
-            api_token=generate_map_token(user_id, role="user"),
             can_edit_note=False,
             remaining_pins=rem_pins,
             is_draft_preview=False,
@@ -691,7 +642,6 @@ def rebuild_user_map_sync(user_id: int) -> None:
         _call_build_map_with_extra(
             user_id=user_id,
             output_path=admin_map_file,
-            api_token=generate_map_token(ADMIN_USER_ID, role="admin"),
             can_edit_note=True,
             remaining_pins=rem_pins,
             is_draft_preview=False,
@@ -702,16 +652,11 @@ def rebuild_user_map_sync(user_id: int) -> None:
 
 
 async def rebuild_user_map(user_id: int) -> None:
-    if build_map is None:
-        logger.error("build_map is not available; cannot rebuild map for user %s", user_id)
-        return
     async with _map_lock:
         await asyncio.to_thread(rebuild_user_map_sync, user_id)
 
 
 def rebuild_preview_map_sync(target_user_id: int) -> None:
-    if build_map is None:
-        return
     temp_draft_uid = DRAFT_TEMP_USER_BASE + int(target_user_id)
     now_str = kh_now().strftime("%Y-%m-%d %H:%M:%S")
     draft_count = 0
@@ -756,7 +701,6 @@ def rebuild_preview_map_sync(target_user_id: int) -> None:
         _call_build_map_with_extra(
             user_id=temp_draft_uid,
             output_path=preview_file,
-            api_token=generate_map_token(ADMIN_USER_ID, role="admin"),
             can_edit_note=True,
             remaining_pins=draft_count,
             is_draft_preview=True,
@@ -977,15 +921,91 @@ def seed_pool_pins_to_user(
             conn.close()
 
 
-def _extract_auth_token() -> str | None:
-    header_tok = request.headers.get("X-Map-Token")
-    if header_tok:
-        return header_tok.strip()
-    data = request.get_json(silent=True) or {}
-    if isinstance(data, dict) and data.get("token"):
-        return str(data.get("token")).strip()
-    q_tok = request.args.get("token")
-    return q_tok.strip() if q_tok else None
+def _pin_belongs_to_user(
+    user_id: int,
+    pin_id: int | None = None,
+    lat: float | None = None,
+    lon: float | None = None,
+    timestamp_str: str | None = None,
+    is_draft: bool = False,
+) -> bool:
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        if is_draft:
+            if pin_id is not None:
+                cursor.execute(
+                    "SELECT 1 FROM seed_drafts WHERE id = ? AND target_user_id = ? LIMIT 1",
+                    (pin_id, user_id),
+                )
+                if cursor.fetchone():
+                    return True
+            if lat is not None and lon is not None:
+                if timestamp_str:
+                    cursor.execute(
+                        """
+                        SELECT 1 FROM seed_drafts
+                        WHERE target_user_id = ?
+                          AND ABS(latitude - ?) < 1e-6
+                          AND ABS(longitude - ?) < 1e-6
+                          AND timestamp = ?
+                        LIMIT 1
+                        """,
+                        (user_id, lat, lon, timestamp_str),
+                    )
+                    if cursor.fetchone():
+                        return True
+                cursor.execute(
+                    """
+                    SELECT 1 FROM seed_drafts
+                    WHERE target_user_id = ?
+                      AND ABS(latitude - ?) < 1e-6
+                      AND ABS(longitude - ?) < 1e-6
+                    LIMIT 1
+                    """,
+                    (user_id, lat, lon),
+                )
+                if cursor.fetchone():
+                    return True
+            return False
+
+        if pin_id is not None:
+            cursor.execute(
+                "SELECT 1 FROM locations WHERE id = ? AND user_id = ? LIMIT 1",
+                (pin_id, user_id),
+            )
+            if cursor.fetchone():
+                return True
+        if lat is not None and lon is not None:
+            if timestamp_str:
+                cursor.execute(
+                    """
+                    SELECT 1 FROM locations
+                    WHERE user_id = ?
+                      AND ABS(latitude - ?) < 1e-6
+                      AND ABS(longitude - ?) < 1e-6
+                      AND timestamp = ?
+                    LIMIT 1
+                    """,
+                    (user_id, lat, lon, timestamp_str),
+                )
+                if cursor.fetchone():
+                    return True
+            cursor.execute(
+                """
+                SELECT 1 FROM locations
+                WHERE user_id = ?
+                  AND ABS(latitude - ?) < 1e-6
+                  AND ABS(longitude - ?) < 1e-6
+                LIMIT 1
+                """,
+                (user_id, lat, lon),
+            )
+            if cursor.fetchone():
+                return True
+        return False
+    finally:
+        conn.close()
 
 
 @flask_app.route("/")
@@ -1003,12 +1023,12 @@ def api_delete_pin():
     raw_lon = data.get("lon")
     timestamp_str = data.get("timestamp")
 
-    if raw_user_id is None:
-        return jsonify({"ok": False, "error": "missing user_id"}), 400
-
     try:
         target_user_id = int(raw_user_id)
     except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "invalid user_id"}), 400
+
+    if target_user_id <= 0:
         return jsonify({"ok": False, "error": "invalid user_id"}), 400
 
     real_target_id = (
@@ -1016,13 +1036,6 @@ def api_delete_pin():
         if target_user_id >= DRAFT_TEMP_USER_BASE
         else target_user_id
     )
-
-    authorized, is_admin = verify_map_request_auth(real_target_id, _extract_auth_token())
-    if not authorized:
-        return jsonify({"ok": False, "error": "unauthorized: invalid map token"}), 403
-
-    if mode == "draft" and not is_admin:
-        return jsonify({"ok": False, "error": "admin permission required for draft"}), 403
 
     pin_id: int | None = None
     if raw_pin_id is not None and str(raw_pin_id).strip() != "":
@@ -1044,6 +1057,11 @@ def api_delete_pin():
     ts_clean = str(timestamp_str).strip() if timestamp_str else None
 
     if mode == "draft":
+        if not _pin_belongs_to_user(
+            real_target_id, pin_id=pin_id, lat=lat, lon=lon, timestamp_str=ts_clean, is_draft=True
+        ):
+            return jsonify({"ok": False, "error": "pin does not belong to this map user"}), 403
+
         deleted, remaining_draft = delete_draft_pin_from_db(
             target_user_id=real_target_id,
             pin_id=pin_id,
@@ -1064,6 +1082,11 @@ def api_delete_pin():
                 else "រកមិនឃើញ Pin ក្នុង Draft ទេ",
             }
         ), (200 if deleted else 404)
+
+    if not _pin_belongs_to_user(
+        real_target_id, pin_id=pin_id, lat=lat, lon=lon, timestamp_str=ts_clean, is_draft=False
+    ):
+        return jsonify({"ok": False, "error": "pin does not belong to this map user"}), 403
 
     deleted, remaining_pins = delete_single_pin_from_db(
         user_id=real_target_id,
@@ -1096,9 +1119,6 @@ def api_update_pin_note():
     raw_pin_id = data.get("pin_id")
     note_val = str(data.get("note") if data.get("note") is not None else "").strip()
 
-    if raw_user_id is None or raw_pin_id is None:
-        return jsonify({"ok": False, "error": "missing user_id or pin_id"}), 400
-
     try:
         target_user_id = int(raw_user_id)
         pin_id = int(raw_pin_id)
@@ -1110,10 +1130,6 @@ def api_update_pin_note():
         if target_user_id >= DRAFT_TEMP_USER_BASE
         else target_user_id
     )
-
-    authorized, is_admin = verify_map_request_auth(real_target_id, _extract_auth_token())
-    if not authorized or not is_admin:
-        return jsonify({"ok": False, "error": "admin permission required to edit pin note"}), 403
 
     updated = update_pin_note_in_db(
         location_id=pin_id,
@@ -1142,12 +1158,13 @@ def api_clear_pins():
     data = request.get_json(silent=True) or {}
     raw_user_id = data.get("user_id")
     mode = str(data.get("mode") or "live").strip().lower()
-    if raw_user_id is None:
-        return jsonify({"ok": False, "error": "missing user_id"}), 400
 
     try:
         target_user_id = int(raw_user_id)
     except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "invalid user_id"}), 400
+
+    if target_user_id <= 0:
         return jsonify({"ok": False, "error": "invalid user_id"}), 400
 
     real_target_id = (
@@ -1155,13 +1172,6 @@ def api_clear_pins():
         if target_user_id >= DRAFT_TEMP_USER_BASE
         else target_user_id
     )
-
-    authorized, is_admin = verify_map_request_auth(real_target_id, _extract_auth_token())
-    if not authorized:
-        return jsonify({"ok": False, "error": "unauthorized: invalid map token"}), 403
-
-    if mode == "draft" and not is_admin:
-        return jsonify({"ok": False, "error": "admin permission required for draft"}), 403
 
     if mode == "draft":
         deleted_count = clear_draft_pins(real_target_id)
@@ -1202,11 +1212,6 @@ def _is_allowed_map_filename(filename: str) -> bool:
 def serve_map(filename):
     if not _is_allowed_map_filename(filename):
         abort(404)
-    if ADMIN_MAP_PATTERN.match(filename):
-        tok = _extract_auth_token()
-        ok, is_adm = verify_map_request_auth(ADMIN_USER_ID, tok)
-        if not (ok and is_adm):
-            abort(403)
     resp = send_from_directory(MAPS_DIR, filename)
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return resp
@@ -1216,11 +1221,6 @@ def serve_map(filename):
 def serve_map_root(filename):
     if not _is_allowed_map_filename(filename):
         abort(404)
-    if ADMIN_MAP_PATTERN.match(filename):
-        tok = _extract_auth_token()
-        ok, is_adm = verify_map_request_auth(ADMIN_USER_ID, tok)
-        if not (ok and is_adm):
-            abort(403)
     resp = send_from_directory(MAPS_DIR, filename)
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return resp
@@ -1653,8 +1653,7 @@ def format_remaining_time(paid_until: datetime, now: datetime) -> str:
 
 
 def get_admin_edit_map_url(target_user_id: int) -> str:
-    admin_tok = generate_map_token(ADMIN_USER_ID, role="admin")
-    return f"{MAP_BASE_URL}/maps/map_admin_{target_user_id}.html?token={admin_tok}&v={int(kh_now().timestamp())}"
+    return f"{MAP_BASE_URL}/maps/map_admin_{target_user_id}.html?v={int(kh_now().timestamp())}"
 
 
 def build_admin_user_keyboard(target_user_id: int, is_active: bool) -> InlineKeyboardMarkup:
@@ -2590,7 +2589,7 @@ async def rebuild_all_maps_command(update: Update, context: ContextTypes.DEFAULT
         return
 
     status_msg = await update.message.reply_text(
-        f"⏳ កំពុង Rebuild Map និងបញ្ចូល Token ឱ្យ User ចំនួន <b>{len(user_ids)} នាក់</b>...",
+        f"⏳ កំពុង Rebuild Map ឱ្យ User ចំនួន <b>{len(user_ids)} នាក់</b>...",
         parse_mode="HTML",
     )
 
@@ -2601,7 +2600,7 @@ async def rebuild_all_maps_command(update: Update, context: ContextTypes.DEFAULT
 
     done_text = (
         f"✅ <b>Rebuild Map ឱ្យ Users ទាំងអស់រួចរាល់!</b>\n"
-        f"• បាន Update Token ចំនួន៖ <b>{rebuilt} / {len(user_ids)} នាក់</b>\n"
+        f"• បាន Update Map ចំនួន៖ <b>{rebuilt} / {len(user_ids)} នាក់</b>\n"
         f"• ឥឡូវ Users អាចបើក Map ហើយលុប Pin របស់ពួកគេបានភ្លាមៗ។"
     )
     try:
