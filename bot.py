@@ -103,8 +103,8 @@ _new_pins_since_backup = 0
 _bot_app = None
 _bot_loop: asyncio.AbstractEventLoop | None = None
 
-# រក្សាស្ថានភាពរង់ចាំបំពេញ Other Note តាម user_id -> location_id
 _pending_other_note: dict[int, int] = {}
+_pending_approve_days: dict[int, dict[str, int]] = {}
 
 MAP_FILE_PATTERN = re.compile(r"^map_\d+\.html$")
 PREVIEW_MAP_PATTERN = re.compile(r"^map_preview_\d+\.html$")
@@ -164,8 +164,28 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
         conn.close()
 
 
+def get_all_registered_user_ids(only_active: bool = False) -> list[int]:
+    """ទាញយកបញ្ជី User IDs ទាំងអស់ចេញពីតារាង subscriptions។"""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        if only_active:
+            cursor.execute(
+                "SELECT user_id FROM subscriptions WHERE is_active = 1 AND user_id < ?",
+                (DRAFT_TEMP_USER_BASE,),
+            )
+        else:
+            cursor.execute(
+                "SELECT user_id FROM subscriptions WHERE user_id < ?",
+                (DRAFT_TEMP_USER_BASE,),
+            )
+        rows = cursor.fetchall()
+        return [int(r[0]) for r in rows if r[0] and int(r[0]) > 0]
+    finally:
+        conn.close()
+
+
 def get_pool_pin_counts() -> tuple[int, int]:
-    """ត្រឡប់ចំនួន Pin ក្នុង (Premium Pool, Super Premium Pool)។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -203,7 +223,6 @@ def prepare_seed_draft(
     limit: int | None = None,
     pool_user_id: int = PREMIUM_POOL_USER_ID,
 ) -> int:
-    """ចម្លង Pin ពី Pool ចូលតារាង seed_drafts របស់ target_user_id សម្រាប់ Admin ឆែក និងកែ/លុបមុនផ្ញើ។"""
     now_str = kh_now().strftime("%Y-%m-%d %H:%M:%S")
     with _db_write_lock:
         conn = get_db_connection()
@@ -336,7 +355,6 @@ def clear_draft_pins(target_user_id: int) -> int:
 
 
 def confirm_and_append_draft_to_user(target_user_id: int) -> int:
-    """បន្ថែម Pin ដែលនៅសល់ក្នុង seed_drafts ចូលទៅក្នុង Pin ពិតរបស់ User (មិនលុប Pin ចាស់របស់ User ឡើយ)។"""
     now_str = kh_now().strftime("%Y-%m-%d %H:%M:%S")
     with _db_write_lock:
         conn = get_db_connection()
@@ -520,7 +538,6 @@ async def rebuild_user_map(user_id: int) -> None:
 
 
 def rebuild_preview_map_sync(target_user_id: int) -> None:
-    """បង្កើតផែនទី Preview (map_preview_<user_id>.html) ពី seed_drafts ដោយមិនប៉ះពាល់ Pin ពិតរបស់ User។"""
     if build_map is None:
         return
     temp_draft_uid = DRAFT_TEMP_USER_BASE + int(target_user_id)
@@ -1390,6 +1407,9 @@ def build_admin_user_keyboard(target_user_id: int, is_active: bool) -> InlineKey
     return InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("✅ Approve", callback_data=f"adm:aprmenu:{target_user_id}"),
+            ],
+            [
                 InlineKeyboardButton("➕ 7 ថ្ងៃ", callback_data=f"adm:add7:{target_user_id}"),
                 InlineKeyboardButton("➕ 30 ថ្ងៃ", callback_data=f"adm:add30:{target_user_id}"),
             ],
@@ -1435,6 +1455,77 @@ def build_admin_user_keyboard(target_user_id: int, is_active: bool) -> InlineKey
                 InlineKeyboardButton("🗑️ Clear Pins", callback_data=f"adm:clear:{target_user_id}"),
             ],
         ]
+    )
+
+
+def build_approve_duration_keyboard(target_user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("3 days", callback_data=f"adm:aprdays:{target_user_id}_3"),
+                InlineKeyboardButton("7 days", callback_data=f"adm:aprdays:{target_user_id}_7"),
+                InlineKeyboardButton("Other", callback_data=f"adm:aprother:{target_user_id}"),
+            ],
+            [
+                InlineKeyboardButton("⬅️ ត្រឡប់ក្រោយ", callback_data=f"adm:aprback:{target_user_id}"),
+            ],
+        ]
+    )
+
+
+async def _send_approved_notification_to_user(
+    context: ContextTypes.DEFAULT_TYPE,
+    target_user_id: int,
+    days: int,
+    new_until: datetime,
+) -> bool:
+    rem, _, _ = get_user_location_stats(target_user_id)
+    map_line = ""
+    if rem > 0:
+        map_line = f"\n🗺️ ផែនទីរបស់អ្នក៖ {MAP_BASE_URL}/maps/map_{target_user_id}.html"
+
+    try:
+        await context.bot.send_message(
+            chat_id=target_user_id,
+            text=(
+                f"🎉 <b>គណនីរបស់អ្នកត្រូវបាន Approve រួចរាល់!</b>\n"
+                f"• សុពលភាព៖ <b>{days} days</b>\n"
+                f"• ផុតកំណត់នៅ៖ <code>{new_until:%Y-%m-%d %H:%M}</code> (ម៉ោងកម្ពុជា)\n"
+                f"• Pin ដែលនៅសល់៖ <b>{rem} Pin</b>{map_line}\n\n"
+                f"ឥឡូវអ្នកអាចចុច <b>📍 ផ្ញើទីតាំងបច្ចុប្បន្ន</b> ដើម្បីប្រើប្រាស់បានភ្លាម។"
+            ),
+            parse_mode="HTML",
+            protect_content=True,
+        )
+        return True
+    except Exception as exc:
+        logger.warning("Failed to send approval notice to user %s: %s", target_user_id, exc)
+        return False
+
+
+async def _finalize_approve_user(
+    context: ContextTypes.DEFAULT_TYPE,
+    admin_reply_target,
+    target_user_id: int,
+    days: int,
+) -> None:
+    now = kh_now()
+    new_until = grant_subscription_days(target_user_id, days, now)
+    notified = await _send_approved_notification_to_user(context, target_user_id, days, new_until)
+    notify_status = (
+        "បានផ្ញើដំណឹងទៅ User រួច"
+        if notified
+        else "មិនទាន់បានផ្ញើដំណឹងទៅ User (User ប្រហែលមិនទាន់ចុច /start)"
+    )
+
+    await admin_reply_target.reply_text(
+        f"✅🎉 <b>បាន Approve User <code>{target_user_id}</code> រួចរាល់!</b>\n"
+        f"• សុពលភាព៖ <b>{days} days</b>\n"
+        f"• ផុតកំណត់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
+        f"• ជូនដំណឹងទៅ User៖ {notify_status}",
+        parse_mode="HTML",
+        reply_markup=build_admin_user_keyboard(target_user_id, True),
+        protect_content=True,
     )
 
 
@@ -1614,6 +1705,33 @@ async def text_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     user_id = update.effective_user.id
+
+    if user_id == ADMIN_USER_ID and user_id in _pending_approve_days:
+        state = _pending_approve_days.get(user_id)
+        if state:
+            if not text.isdigit() or int(text) <= 0:
+                await update.message.reply_text(
+                    "⚠️ សូមវាយចំនួនថ្ងៃជាលេខវិជ្ជមាន (ឧទាហរណ៍៖ 3, 7, 15, 30)៖",
+                    protect_content=True,
+                )
+                return
+
+            days = int(text)
+            target_uid = int(state["target_user_id"])
+            _pending_approve_days.pop(user_id, None)
+
+            try:
+                await context.bot.edit_message_reply_markup(
+                    chat_id=state["chat_id"],
+                    message_id=state["message_id"],
+                    reply_markup=build_admin_user_keyboard(target_uid, True),
+                )
+            except Exception:
+                pass
+
+            await _finalize_approve_user(context, update.message, target_uid, days)
+            return
+
     location_id = _pending_other_note.get(user_id)
     if location_id is None:
         return
@@ -1649,15 +1767,57 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     if len(parts) != 3 or parts[0] != "adm":
         return
 
-    action, raw_uid = parts[1], parts[2]
+    action, raw_payload = parts[1], parts[2]
+    uid_part = raw_payload.split("_", 1)[0] if action == "aprdays" else raw_payload
     try:
-        target_user_id = int(raw_uid)
+        target_user_id = int(uid_part)
     except ValueError:
         await query.answer("User ID មិនត្រឹមត្រូវ", show_alert=True)
         return
 
     now = kh_now()
-    if action == "add7":
+    if action == "aprmenu":
+        await query.answer("ជ្រើសរើសសុពលភាព")
+        await query.edit_message_reply_markup(
+            reply_markup=build_approve_duration_keyboard(target_user_id)
+        )
+    elif action == "aprback":
+        _pending_approve_days.pop(query.from_user.id, None)
+        _, is_active_val, _, _, _, _, _ = get_single_user_details(target_user_id)
+        await query.answer()
+        await query.edit_message_reply_markup(
+            reply_markup=build_admin_user_keyboard(target_user_id, is_active_val == 1)
+        )
+    elif action == "aprdays":
+        try:
+            days = int(raw_payload.split("_", 1)[1])
+        except (IndexError, ValueError):
+            await query.answer("ចំនួនថ្ងៃមិនត្រឹមត្រូវ", show_alert=True)
+            return
+        _pending_approve_days.pop(query.from_user.id, None)
+        await query.answer(f"បាន Approve {days} days", show_alert=False)
+        try:
+            await query.edit_message_reply_markup(
+                reply_markup=build_admin_user_keyboard(target_user_id, True)
+            )
+        except Exception:
+            pass
+        if query.message:
+            await _finalize_approve_user(context, query.message, target_user_id, days)
+    elif action == "aprother":
+        _pending_approve_days[query.from_user.id] = {
+            "target_user_id": target_user_id,
+            "chat_id": query.message.chat_id if query.message else ADMIN_USER_ID,
+            "message_id": query.message.message_id if query.message else 0,
+        }
+        await query.answer()
+        if query.message:
+            await query.message.reply_text(
+                f"✍️ សូមវាយចំនួនថ្ងៃ (ជាលេខ ឧទាហរណ៍ <code>15</code>) ដើម្បី Approve ឱ្យ User <code>{target_user_id}</code>៖",
+                parse_mode="HTML",
+                protect_content=True,
+            )
+    elif action == "add7":
         new_until = grant_subscription_days(target_user_id, 7, now)
         await query.answer("បានបន្ថែម 7 ថ្ងៃ", show_alert=False)
         await query.message.reply_text(
@@ -1918,6 +2078,70 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"🗑️ បានលុប Pin ចំនួន <b>{deleted} Pin</b> របស់ ID <code>{target_user_id}</code> (Pin នៅសល់៖ <b>0 Pin</b>)",
             parse_mode="HTML",
         )
+
+
+async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ command សម្រាប់ Admin ផ្ញើសារជូនដំណឹងទៅកាន់ Users ទាំងអស់ (/broadcast <សារដំណឹង>) """
+    if not update.message or not update.effective_user:
+        return
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "📢 <b>របៀបប្រើ Command ផ្ញើសារដំណឹង៖</b>\n"
+            "<code>/broadcast សាររបស់អ្នក...</code>\n\n"
+            "<u>ឧទាហរណ៍៖</u>\n"
+            "<code>/broadcast 📢 ជូនដំណឹង៖ ប្រព័ន្ធ MotoTrackKhmer នឹងធ្វើការ Update មុខងារថ្មីនៅម៉ោង 12:00 ថ្ងៃនេះ។</code>",
+            parse_mode="HTML",
+            protect_content=True,
+        )
+        return
+
+    broadcast_text = " ".join(context.args).strip()
+    user_ids = get_all_registered_user_ids(only_active=False)
+
+    if not user_ids:
+        await update.message.reply_text("⚠️ មិនទាន់មាន User ណាម្នាក់ក្នុងប្រព័ន្ធដើម្បីផ្ញើសារដំណឹងទេ។")
+        return
+
+    msg_status = await update.message.reply_text(
+        f"⏳ កំពុងផ្ញើសារដំណឹងទៅកាន់ User ទាំងអស់ (សរុប៖ {len(user_ids)} នាក់)...",
+        protect_content=True,
+    )
+
+    success_count = 0
+    fail_count = 0
+
+    announcement_message = (
+        f"📢 <b>សេចក្តីជូនដំណឹង (MotoTrackKhmer)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━\n\n"
+        f"{broadcast_text}\n\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}"
+    )
+
+    for uid in user_ids:
+        try:
+            await context.bot.send_message(
+                chat_id=uid,
+                text=announcement_message,
+                parse_mode="HTML",
+                protect_content=True,
+            )
+            success_count += 1
+            await asyncio.sleep(0.05)
+        except Exception as exc:
+            logger.warning("Failed to broadcast message to user %s: %s", uid, exc)
+            fail_count += 1
+
+    await msg_status.edit_text(
+        f"📢✅ <b>បានផ្ញើសារដំណឹងរួចរាល់!</b>\n"
+        f"• ផ្ញើបានជោគជ័យ៖ <b>{success_count} នាក់</b>\n"
+        f"• បរាជ័យ (Block Bot/គ្មាន Account)៖ <b>{fail_count} នាក់</b>\n"
+        f"• សរុប៖ <b>{len(user_ids)} នាក់</b>",
+        parse_mode="HTML",
+    )
 
 
 async def collect_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2427,13 +2651,7 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text("user_id និង days ត្រូវជាលេខ។", protect_content=True)
         return
 
-    new_until = grant_subscription_days(target_user_id, days, kh_now())
-    await update.message.reply_text(
-        f"✅ បាន Approve {days} ថ្ងៃឱ្យ Account ID {target_user_id} រួចរាល់។\n"
-        f"សុពលភាពដល់៖ {new_until:%Y-%m-%d %H:%M}",
-        reply_markup=build_admin_user_keyboard(target_user_id, True),
-        protect_content=True,
-    )
+    await _finalize_approve_user(context, update.message, target_user_id, days)
 
 
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2546,6 +2764,8 @@ def main() -> None:
     application.add_handler(CommandHandler("disable", disable_command))
     application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CommandHandler("user", user_info_command))
+    application.add_handler(CommandHandler("broadcast", broadcast_command))
+    application.add_handler(CommandHandler("announce", broadcast_command))
     application.add_handler(CommandHandler("collect_pins", collect_pins_command))
     application.add_handler(CommandHandler("seed_user", seed_user_command))
     application.add_handler(CommandHandler("backup", backup_command))
