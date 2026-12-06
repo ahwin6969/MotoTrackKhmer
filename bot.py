@@ -924,13 +924,14 @@ def api_delete_pin():
             }
         ), (200 if deleted else 404)
 
-    deleted, remaining_pins = delete_single_pin_from_db(
+    deleted, _ = delete_single_pin_from_db(
         user_id=target_user_id,
         pin_id=pin_id,
         lat=lat,
         lon=lon,
         timestamp_str=ts_clean,
     )
+    remaining_pins, _, _ = get_user_location_stats(target_user_id)
 
     if deleted:
         rebuild_user_map_sync(target_user_id)
@@ -938,7 +939,7 @@ def api_delete_pin():
 
         msg_user = (
             f"🗑️ <b>បានលុប 1 Pin ចេញពីផែនទីតាម Web Map រួចរាល់!</b>\n"
-            f"📍 Pin ដែលនៅសល់បច្ចុប្បន្ន៖ <b>{remaining_pins} Pin</b>\n"
+            f"📍 Pin ដែលនៅសល់បច្ចុប្បន្ន (DB)៖ <b>{remaining_pins} Pin</b>\n"
             f"🗺️ មើលផែនទីបច្ចុប្បន្ន៖ {map_url}"
         )
         send_telegram_message_async(target_user_id, msg_user)
@@ -984,12 +985,13 @@ def api_clear_pins():
         ), 200
 
     deleted_count = delete_user_pins(target_user_id)
+    remaining_pins, _, _ = get_user_location_stats(target_user_id)
     rebuild_user_map_sync(target_user_id)
     map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
 
     msg_user = (
         f"🗑️ <b>បានលុប Pin ទាំងអស់ ({deleted_count} Pin) តាម Web Map រួចរាល់!</b>\n"
-        f"📍 Pin ដែលនៅសល់៖ <b>0 Pin</b>\n"
+        f"📍 Pin ដែលនៅសល់ (DB)៖ <b>{remaining_pins} Pin</b>\n"
         f"🗺️ មើលផែនទី៖ {map_url}"
     )
     send_telegram_message_async(target_user_id, msg_user)
@@ -999,7 +1001,7 @@ def api_clear_pins():
             "ok": True,
             "user_id": target_user_id,
             "deleted_count": deleted_count,
-            "remaining_pins": 0,
+            "remaining_pins": remaining_pins,
             "message": f"បានលុប Pin ទាំងអស់ ({deleted_count} Pin) ចេញពី Database រួចរាល់",
         }
     ), 200
@@ -1566,7 +1568,7 @@ async def _send_approved_notification_to_user(
                 f"🎉 <b>គណនីរបស់អ្នកត្រូវបាន Approve រួចរាល់!</b>\n"
                 f"• សុពលភាព៖ <b>{days} days</b>\n"
                 f"• ផុតកំណត់នៅ៖ <code>{new_until:%Y-%m-%d %H:%M}</code> (ម៉ោងកម្ពុជា)\n"
-                f"• Pin ដែលនៅសល់៖ <b>{rem} Pin</b>{map_line}\n\n"
+                f"• Pin ដែលនៅសល់ (DB)៖ <b>{rem} Pin</b>{map_line}\n\n"
                 f"ឥឡូវអ្នកអាចចុច <b>📍 ផ្ញើទីតាំងបច្ចុប្បន្ន</b> ដើម្បីប្រើប្រាស់បានភ្លាម។"
             ),
             parse_mode="HTML",
@@ -1761,12 +1763,14 @@ async def note_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     await rebuild_user_map(user_id)
-    await query.answer(f"បានរក្សា Note: {fare_option}", show_alert=False)
+    remaining_pins, _, _ = get_user_location_stats(user_id)
+    await query.answer(f"បានរក្សា Note: {fare_option} (DB: {remaining_pins} Pin)", show_alert=False)
 
     if query.message:
         map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
         await query.message.edit_text(
             f"✅ បានរក្សា Note របស់ Pin នេះ៖ <b>{fare_option}</b>\n"
+            f"📍 Pin ដែលនៅសល់ (DB)៖ <b>{remaining_pins} Pin</b>\n"
             f"🗺️ មើលផែនទី៖ {map_url}",
             parse_mode="HTML",
         )
@@ -1821,9 +1825,11 @@ async def text_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     await rebuild_user_map(user_id)
+    remaining_pins, _, _ = get_user_location_stats(user_id)
     map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
     await update.message.reply_text(
         f"✅ បានរក្សា Note ចូល Pin រួចរាល់៖ {text}\n"
+        f"📍 Pin ដែលនៅសល់ (DB)៖ {remaining_pins} Pin\n"
         f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
         protect_content=True,
     )
@@ -1957,7 +1963,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                     f"🎁✅ <b>កញ្ចប់ Premium របស់អ្នកត្រូវបានបញ្ជូនរួចរាល់!</b>\n"
                     f"• ថែមសុពលភាព៖ <b>30 ថ្ងៃ</b> (ដល់ <code>{new_until:%Y-%m-%d %H:%M}</code>)\n"
                     f"• Pin ថ្មីដែលបានបន្ថែមជូន៖ <b>+{added} Pin</b> (Pin ចាស់របស់អ្នកនៅដដែល!)\n"
-                    f"• Pin សរុបបច្ចុប្បន្ន៖ <b>{rem} Pin</b>\n"
+                    f"• Pin សរុបបច្ចុប្បន្ន (DB)៖ <b>{rem} Pin</b>\n"
                     f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}"
                 ),
                 parse_mode="HTML",
@@ -1979,7 +1985,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"• User ID៖ <code>{target_user_id}</code>\n"
             f"• សុពលភាពដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
             f"• Pin ដែលបន្ថែមថ្មី (រក្សា Pin ចាស់របស់ User ដដែល)៖ <b>+{added} Pin</b>\n"
-            f"• Pin សរុបរបស់ User៖ <b>{rem} Pin</b>\n"
+            f"• Pin សរុបរបស់ User (DB)៖ <b>{rem} Pin</b>\n"
             f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
             f"🗺️ ផែនទីពិតរបស់ User៖ {map_url}",
             parse_mode="HTML",
@@ -2002,7 +2008,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 text=(
                     f"🎁🎉 <b>កញ្ចប់ Premium របស់អ្នកត្រូវបានបើកដំណើរការ!</b>\n"
                     f"• ថែមសុពលភាព៖ <b>30 ថ្ងៃ</b> (ដល់ <code>{new_until:%Y-%m-%d %H:%M}</code>)\n"
-                    f"• Pin ចាប់ផ្តើមដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (Pin ចាស់នៅដដែល · សរុប៖ <b>{rem} Pin</b>)\n"
+                    f"• Pin ចាប់ផ្តើមដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (Pin ចាស់នៅដដែល · DB សរុប៖ <b>{rem} Pin</b>)\n"
                     f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}"
                 ),
                 parse_mode="HTML",
@@ -2025,7 +2031,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"🎁✅ <b>បើកកញ្ចប់ 30 ថ្ងៃ + Seed Pin រួចរាល់</b>\n"
             f"• User ID៖ <code>{target_user_id}</code>\n"
             f"• សុពលភាពដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
-            f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
+            f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (DB សរុប៖ <b>{rem} Pin</b>)\n"
             f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
             f"🗺️ ផែនទីរបស់ User៖ {map_url}",
             parse_mode="HTML",
@@ -2048,7 +2054,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 text=(
                     f"🎁⭐ <b>កញ្ចប់ Super Premium របស់អ្នកត្រូវបានបើកដំណើរការ!</b>\n"
                     f"• ថែមសុពលភាព៖ <b>30 ថ្ងៃ</b> (ដល់ <code>{new_until:%Y-%m-%d %H:%M}</code>)\n"
-                    f"• Super Pin (≥4,000៛) ដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (Pin ចាស់នៅដដែល · សរុប៖ <b>{rem} Pin</b>)\n"
+                    f"• Super Pin (≥4,000៛) ដែលបានផ្ទេរជូន៖ <b>+{added} Pin</b> (Pin ចាស់នៅដដែល · DB សរុប៖ <b>{rem} Pin</b>)\n"
                     f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}"
                 ),
                 parse_mode="HTML",
@@ -2071,7 +2077,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"🎁⭐✅ <b>បើកកញ្ចប់ 30 ថ្ងៃ + Super Pin រួចរាល់</b>\n"
             f"• User ID៖ <code>{target_user_id}</code>\n"
             f"• សុពលភាពដល់៖ <code>{new_until:%Y-%m-%d %H:%M}</code>\n"
-            f"• Super Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (សរុប៖ <b>{rem} Pin</b>)\n"
+            f"• Super Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (DB សរុប៖ <b>{rem} Pin</b>)\n"
             f"• ស្ថានភាពជូនដំណឹង៖ {notify_status}\n"
             f"🗺️ ផែនទីរបស់ User៖ {map_url}",
             parse_mode="HTML",
@@ -2141,16 +2147,17 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         rem, _, _ = get_user_location_stats(target_user_id)
         await query.answer("បាន Rebuild Map", show_alert=False)
         await query.message.reply_text(
-            f"🗺️ បានបង្កើត Map ថ្មីឱ្យ ID <code>{target_user_id}</code> (Pin នៅសល់៖ <b>{rem} Pin</b>)\n"
+            f"🗺️ បានបង្កើត Map ថ្មីឱ្យ ID <code>{target_user_id}</code> (Pin នៅសល់ DB៖ <b>{rem} Pin</b>)\n"
             f"{MAP_BASE_URL}/maps/map_{target_user_id}.html",
             parse_mode="HTML",
         )
     elif action == "clear":
         deleted = delete_user_pins(target_user_id)
         await rebuild_user_map(target_user_id)
+        rem, _, _ = get_user_location_stats(target_user_id)
         await query.answer(f"បានលុប {deleted} Pin", show_alert=False)
         await query.message.reply_text(
-            f"🗑️ បានលុប Pin ចំនួន <b>{deleted} Pin</b> របស់ ID <code>{target_user_id}</code> (Pin នៅសល់៖ <b>0 Pin</b>)",
+            f"🗑️ បានលុប Pin ចំនួន <b>{deleted} Pin</b> របស់ ID <code>{target_user_id}</code> (Pin នៅសល់ DB៖ <b>{rem} Pin</b>)",
             parse_mode="HTML",
         )
 
@@ -2507,7 +2514,7 @@ async def seed_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await update.message.reply_text(
         f"🎁 <b>ផ្ទេរ Pin {pack_name} ទៅ ID <code>{target_user_id}</code> រួចរាល់</b>\n"
         f"• Pin ដែលបានបន្ថែមថ្មី៖ <b>+{added} Pin</b> (Pin ចាស់នៅដដែល)\n"
-        f"• Pin សរុបដែល User កំពុងមាន៖ <b>{remaining_pins} Pin</b>\n"
+        f"• Pin សរុបដែល User កំពុងមាន (DB)៖ <b>{remaining_pins} Pin</b>\n"
         f"🗺️ ផែនទីរបស់ User៖ {map_url}",
         parse_mode="HTML",
         reply_markup=build_admin_user_keyboard(target_user_id, True),
@@ -2563,7 +2570,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "📋 បញ្ជី User ទាំងអស់ (MotoTrackKhmer)",
         f"• User សរុប៖ {summary['total_users']} នាក់",
         f"• 🟢 កំពុងដំណើរការ៖ {summary['active']} | 🟡 រង់ចាំ/បិទ៖ {summary['pending_or_disabled']} | 🔴 ផុតកំណត់៖ {summary['expired']}",
-        f"• 📍 Pin ដែលនៅសល់ទាំងអស់៖ {summary['remaining_pins']} Pin",
+        f"• 📍 Pin ដែលនៅសល់ទាំងអស់ (DB)៖ {summary['remaining_pins']} Pin",
         f"• ទំព័រ៖ {summary['page']}/{total_pages}",
         "",
     ]
@@ -2582,7 +2589,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             badge = "🟢 Active"
 
         lines.append(
-            f"• ID <code>{uid}</code> | {badge} | ដល់ {paid_dt:%Y-%m-%d %H:%M} | 📍 នៅសល់ {pin_count} Pin"
+            f"• ID <code>{uid}</code> | {badge} | ដល់ {paid_dt:%Y-%m-%d %H:%M} | 📍 DB នៅសល់ {pin_count} Pin"
         )
 
     lines.append("\nប្រើ /user &lt;user_id&gt; ដើម្បីមើលព័ត៌មានលម្អិត និងប៊ូតុងគ្រប់គ្រង។")
@@ -2618,9 +2625,10 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     now = kh_now()
-    exists, is_active_val, started_at, paid_until_str, remaining_pins, last_lat, last_lon = (
+    exists, is_active_val, started_at, paid_until_str, _, last_lat, last_lon = (
         get_single_user_details(target_user_id)
     )
+    remaining_pins, _, _ = get_user_location_stats(target_user_id)
     std_pool_cnt, sup_pool_cnt = get_pool_pin_counts()
     draft_cnt = get_draft_count(target_user_id)
 
@@ -2663,7 +2671,7 @@ async def user_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"• ស្ថានភាព៖ {status_text}\n"
         f"• ចាប់ផ្តើម៖ {started_at or 'មិនទាន់មាន'}\n"
         f"• ផុតកំណត់៖ {paid_dt:%Y-%m-%d %H:%M}\n"
-        f"• Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
+        f"• Pin ដែលនៅសល់ (DB)៖ {remaining_pins} Pin\n"
         f"• 🔍 Draft រង់ចាំបញ្ជាក់៖ <b>{draft_cnt} Pin</b>\n"
         f"• 📦 Pool ស្តុក (≤5k / ≥4k)៖ <b>{std_pool_cnt} Pin</b> / <b>{sup_pool_cnt} Super Pin</b>\n"
         f"• កូអរដោនេចុងក្រោយ៖ {coord_line}{map_line}",
@@ -2705,7 +2713,7 @@ async def clear_pins_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     map_url = f"{MAP_BASE_URL}/maps/map_{target_user_id}.html"
     await update.message.reply_text(
         f"🗑️ បានលុប Pin ចំនួន {deleted_count} Pin រួចរាល់ (សម្រាប់ ID {target_user_id})។\n"
-        f"📍 Pin ដែលនៅសល់បច្ចុប្បន្ន៖ {remaining_pins} Pin\n"
+        f"📍 Pin ដែលនៅសល់បច្ចុប្បន្ន (DB)៖ {remaining_pins} Pin\n"
         f"🗺️ ផែនទីត្រូវបាន Update តាម Pin ដែលនៅសល់៖ {map_url}",
         protect_content=True,
     )
@@ -2780,7 +2788,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🆔 Account ID: {user_id}\n"
             f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin\n"
             f"⏳ សុពលភាព៖ {until_text}\n"
-            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
+            f"📍 Pin ដែលនៅសល់ (DB)៖ {remaining_pins} Pin\n"
             f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
             f"ដើម្បីបើកប្រើប្រាស់។",
             protect_content=True,
@@ -2794,7 +2802,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🟢 ស្ថានភាព៖ កំពុងដំណើរការ\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {rem_text}\n"
-            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
+            f"📍 Pin ដែលនៅសល់ (DB)៖ {remaining_pins} Pin\n"
             f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}",
             protect_content=True,
         )
@@ -2802,7 +2810,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text(
             f"🆔 Account ID: {user_id}\n"
             f"🔴 ស្ថានភាព៖ ផុតកំណត់នៅ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin\n"
+            f"📍 Pin ដែលនៅសល់ (DB)៖ {remaining_pins} Pin\n"
             f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់។",
             protect_content=True,
         )
@@ -2842,7 +2850,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"🟢 ស្ថានភាព៖ បាន Approve និងកំពុងដំណើរការ។\n"
             f"⏳ សុពលភាពដល់៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
             f"📅 នៅសល់៖ {remaining_text}\n"
-            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin{map_line}\n"
+            f"📍 Pin ដែលនៅសល់ (DB)៖ {remaining_pins} Pin{map_line}\n"
             f"📞 ទាក់ទង Admin៖ {ADMIN_USERNAME}\n\n"
             f"សូមចុចប៊ូតុងខាងក្រោម ដើម្បីផ្ញើទីតាំង GPS។"
         )
@@ -2851,7 +2859,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"{header}\n\n"
             f"🆔 Account ID: {user_id}\n"
             f"🟡 ស្ថានភាព៖ រង់ចាំការ Approve ពី Admin។\n"
-            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin{map_line}\n\n"
+            f"📍 Pin ដែលនៅសល់ (DB)៖ {remaining_pins} Pin{map_line}\n\n"
             f"សូមផ្ញើ Account ID ({user_id}) ទៅកាន់ Admin {ADMIN_USERNAME} "
             f"ដើម្បីបើកសិទ្ធិប្រើប្រាស់។"
         )
@@ -2861,7 +2869,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"🆔 Account ID: {user_id}\n"
             f"🔴 សេវាកម្មរបស់អ្នកបានផុតកំណត់ហើយ។\n"
             f"📅 ផុតកំណត់នៅ៖ {paid_until:%Y-%m-%d %H:%M} (ម៉ោងកម្ពុជា)\n"
-            f"📍 Pin ដែលនៅសល់៖ {remaining_pins} Pin{map_line}\n\n"
+            f"📍 Pin ដែលនៅសល់ (DB)៖ {remaining_pins} Pin{map_line}\n\n"
             f"សូមទាក់ទង Admin {ADMIN_USERNAME} ដើម្បីបន្តប្រើប្រាស់សេវាកម្ម។"
         )
 
@@ -2958,14 +2966,15 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
         return
 
-    location_id, remaining_pins = save_location_keep_history(user_id, lat, lon, now_str, note="")
+    location_id, _ = save_location_keep_history(user_id, lat, lon, now_str, note="")
     await rebuild_user_map(user_id)
+    remaining_pins, _, _ = get_user_location_stats(user_id)
 
     map_url = f"{MAP_BASE_URL}/maps/map_{user_id}.html"
     rem_text = format_remaining_time(paid_until, now)
 
     await update.message.reply_text(
-        f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ!📍 (Pin ដែលនៅសល់៖ {remaining_pins} Pin)\n"
+        f"✅ បានរក្សាទុកទីតាំងត្រឹមត្រូវ!📍 (Pin ដែលនៅសល់ DB៖ {remaining_pins} Pin)\n"
         f"🕒 ម៉ោង៖ {now_str}\n"
         f"⏳ សុពលភាពនៅសល់៖ {rem_text}\n\n"
         f"🗺️ មើលផែនទីរបស់អ្នក៖ {map_url}",
