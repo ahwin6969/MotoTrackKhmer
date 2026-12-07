@@ -6,7 +6,6 @@ from pathlib import Path
 
 DEFAULT_DB_PATH = Path(os.environ.get("DB_PATH", "/var/data/tada_rider_map.db"))
 DEFAULT_MAPS_DIR = Path(os.environ.get("MAPS_DIR", "/var/data/maps"))
-DRAFT_TEMP_USER_BASE = 8888800000
 
 
 def _load_locations_from_db(
@@ -86,8 +85,6 @@ def _load_locations_from_db(
 def _render_map_html(
     points: list[dict],
     user_id: int | None = None,
-    is_draft_preview: bool = False,
-    real_user_id: int | None = None,
 ) -> str:
     points_json = json.dumps(points, ensure_ascii=False)
     effective_target_uid = (
@@ -96,9 +93,7 @@ def _render_map_html(
         else (points[0]["user_id"] if points and points[0].get("user_id") is not None else 0)
     )
 
-    if is_draft_preview and real_user_id is not None:
-        title_text = html.escape(f"MotoTrackKhmer — Draft Preview ({real_user_id})")
-    elif user_id is not None:
+    if user_id is not None:
         title_text = html.escape(f"MotoTrackKhmer — User {user_id}")
     else:
         title_text = "MotoTrackKhmer — Map"
@@ -473,7 +468,7 @@ def _render_map_html(
   <div id="settingsPanel" class="settings-panel">
     <div class="panel-header">
       <div class="panel-title">⚙️ កំណត់ Pin &amp; ទិសដៅ</div>
-      <div class="rem-badge">Pin នៅសល់៖ <span id="remCount">0</span></div>
+      <div class="rem-badge">Pin ក្នុងផែនទី៖ <span id="remCount">0</span></div>
     </div>
 
     <div class="quick-toolbar">
@@ -508,7 +503,7 @@ def _render_map_html(
 
     <button class="btn-clear-db" onclick="clearAllPins()">🧹 លុប Pin ទាំងអស់របស់ User (ពី DB)</button>
 
-    <div class="db-footer">Pin ក្នុង DB សរុប៖ <span id="dbRemCount">0</span> Pin</div>
+    <div class="db-footer">Pin ក្នុងផែនទីសរុប៖ <span id="dbRemCount">0</span> Pin</div>
   </div>
 
   <div class="legend-card">
@@ -528,128 +523,25 @@ def _render_map_html(
   ></script>
   <script>
     function resolveInitialUserId(fallbackUid, pts) {{
-      let uid = 0;
       if (fallbackUid && fallbackUid > 0) {{
-        uid = Number(fallbackUid);
-      }} else if (Array.isArray(pts) && pts.length > 0 && pts[0].user_id) {{
-        uid = Number(pts[0].user_id);
-      }} else {{
-        const q = new URLSearchParams(window.location.search).get("user_id");
-        if (q && /^\d+$/.test(q)) {{
-          uid = parseInt(q, 10);
-        }} else {{
-          const m = window.location.pathname.match(/(?:map_(?:preview_)?|\/map\/)(\d+)(?:\.html)?$/);
-          if (m) uid = parseInt(m[1], 10);
-        }}
+        return Number(fallbackUid);
       }}
-      if (uid >= {DRAFT_TEMP_USER_BASE}) {{
-        uid = uid - {DRAFT_TEMP_USER_BASE};
+      if (Array.isArray(pts) && pts.length > 0 && pts[0].user_id) {{
+        return Number(pts[0].user_id);
       }}
-      return uid;
+      const q = new URLSearchParams(window.location.search).get("user_id");
+      if (q && /^\d+$/.test(q)) {{
+        return parseInt(q, 10);
+      }}
+      const m = window.location.pathname.match(/(?:map_|\/map\/)(\d+)(?:\.html)?$/);
+      if (m) return parseInt(m[1], 10);
+      return 0;
     }}
 
     const INITIAL_POINTS = {points_json};
     const TARGET_USER_ID = resolveInitialUserId({int(effective_target_uid)}, INITIAL_POINTS);
-    const MAP_MODE = "live";
-    const DELETED_STORAGE_KEY = `mototrack_deleted_pins_v3_${{TARGET_USER_ID || "all"}}`;
-    const CLEARED_ALL_KEY = `mototrack_cleared_all_v3_${{TARGET_USER_ID || "all"}}`;
 
-    function getPinSignatures(pt) {{
-      const latPart = pt && typeof pt.lat === "number" ? pt.lat.toFixed(6) : String((pt && pt.lat) || "");
-      const lonPart = pt && typeof pt.lon === "number" ? pt.lon.toFixed(6) : String((pt && pt.lon) || "");
-      const tsPart = String((pt && pt.timestamp) || "").trim();
-      const notePart = String((pt && pt.note) || "").trim();
-      const idPart = pt && pt.id !== null && pt.id !== undefined ? String(pt.id) : "";
-
-      const sigs = [];
-      if (idPart) sigs.push(`id:${{idPart}}`);
-      if (latPart || lonPart || tsPart) {{
-        sigs.push(`coord_ts:${{latPart}},${{lonPart}}|${{tsPart}}`);
-      }}
-      if (latPart || lonPart || notePart) {{
-        sigs.push(`coord_note:${{latPart}},${{lonPart}}|${{notePart}}`);
-      }}
-      return sigs;
-    }}
-
-    function readStorageItem(key) {{
-      try {{
-        return localStorage.getItem(key) || sessionStorage.getItem(key);
-      }} catch (_) {{
-        try {{
-          return sessionStorage.getItem(key);
-        }} catch (__) {{
-          return null;
-        }}
-      }}
-    }}
-
-    function writeStorageItem(key, value) {{
-      try {{
-        localStorage.setItem(key, value);
-      }} catch (_) {{}}
-      try {{
-        sessionStorage.setItem(key, value);
-      }} catch (_) {{}}
-    }}
-
-    function removeStorageItem(key) {{
-      try {{
-        localStorage.removeItem(key);
-      }} catch (_) {{}}
-      try {{
-        sessionStorage.removeItem(key);
-      }} catch (_) {{}}
-    }}
-
-    function loadDeletedPinSet() {{
-      try {{
-        const raw = readStorageItem(DELETED_STORAGE_KEY);
-        const arr = raw ? JSON.parse(raw) : [];
-        return new Set(Array.isArray(arr) ? arr : []);
-      }} catch (_) {{
-        return new Set();
-      }}
-    }}
-
-    function saveDeletedPinForPoint(pt) {{
-      const set = loadDeletedPinSet();
-      getPinSignatures(pt).forEach((s) => set.add(s));
-      writeStorageItem(DELETED_STORAGE_KEY, JSON.stringify(Array.from(set)));
-    }}
-
-    function isPointDeleted(pt, deletedSet) {{
-      const sigs = getPinSignatures(pt);
-      return sigs.some((s) => deletedSet.has(s));
-    }}
-
-    function isClearedAllActive() {{
-      return readStorageItem(CLEARED_ALL_KEY) === "1";
-    }}
-
-    function setClearedAllActive(val) {{
-      if (val) {{
-        writeStorageItem(CLEARED_ALL_KEY, "1");
-        removeStorageItem(DELETED_STORAGE_KEY);
-      }} else {{
-        removeStorageItem(CLEARED_ALL_KEY);
-      }}
-    }}
-
-    function filterOutDeletedPins(pts) {{
-      if (!Array.isArray(pts) || pts.length === 0) return [];
-      const deletedSet = loadDeletedPinSet();
-      const clearedAll = isClearedAllActive();
-      const filtered = [];
-      pts.forEach((pt) => {{
-        if (isPointDeleted(pt, deletedSet)) return;
-        if (clearedAll && (!pt.id || Number(pt.id) <= 0)) return;
-        filtered.push(pt);
-      }});
-      return filtered;
-    }}
-
-    let allPoints = filterOutDeletedPins(INITIAL_POINTS);
+    let allPoints = Array.isArray(INITIAL_POINTS) ? INITIAL_POINTS.slice() : [];
     let selectedDateFilter = "ALL";
     let selectedIdx = Math.max(0, allPoints.length - 1);
     let myLatLng = null;
@@ -1111,7 +1003,7 @@ def _render_map_html(
         : "មិនទាន់កំណត់ទីតាំងខ្ញុំ";
 
       box.innerHTML =
-        `<div>លំដាប់ Pin៖ #${{selectedIdx + 1}} / ${{points.length}} (នៅសល់៖ ${{points.length}} Pin)</div>` +
+        `<div>លំដាប់ Pin៖ #${{selectedIdx + 1}} / ${{points.length}} (ក្នុងផែនទី៖ ${{points.length}} Pin)</div>` +
         noteBadge +
         `<div>បូកដល់ Pin #${{selectedIdx + 1}}៖ ${{cumFare.toLocaleString()}}៛</div>` +
         `<div>ថ្ងៃបរិច្ឆេទ៖ ${{escapeHtml(formatDateOnlyUtc7(pt.timestamp))}} · ម៉ោង៖ ${{escapeHtml(formatTimeOnlyUtc7(pt.timestamp))}}</div>` +
@@ -1194,7 +1086,6 @@ def _render_map_html(
         if (seg.coords.length > 0) coords = seg.coords;
         if (seg.distanceMeters > 0) distMeters = seg.distanceMeters;
       }} catch (_) {{
-        // Fallback ទៅខ្សែត្រង់ប្រសិនបើ OSRM មិនឆ្លើយតប
       }}
 
       if (currentSeq !== dirRenderSeq || !showDirectionOnMap) return;
@@ -1316,25 +1207,11 @@ def _render_map_html(
       showToast("បានទាញយក JSON");
     }}
 
-    function removePinFromLocalState(targetPt) {{
-      saveDeletedPinForPoint(targetPt);
-      const deletedSet = loadDeletedPinSet();
-      allPoints = allPoints.filter((item) => item !== targetPt && !isPointDeleted(item, deletedSet));
-      selectedIdx = Math.max(0, Math.min(selectedIdx, allPoints.length - 1));
-      if (allPoints.length === 0) {{
-        cancelDirections(true);
-      }}
-      renderMap(false, false);
-    }}
-
     async function deleteSelectedPin() {{
       const points = getFilteredPoints();
       if (points.length === 0 || selectedIdx < 0 || !points[selectedIdx]) return;
       const pt = points[selectedIdx];
-      let uidToSend = TARGET_USER_ID || pt.user_id || 0;
-      if (uidToSend >= {DRAFT_TEMP_USER_BASE}) {{
-        uidToSend = uidToSend - {DRAFT_TEMP_USER_BASE};
-      }}
+      const uidToSend = TARGET_USER_ID || pt.user_id || 0;
       const btn = document.getElementById("btnDeletePin");
       if (btn) btn.disabled = true;
 
@@ -1344,7 +1221,6 @@ def _render_map_html(
           headers: {{ "Content-Type": "application/json" }},
           body: JSON.stringify({{
             user_id: uidToSend,
-            mode: MAP_MODE,
             id: pt.id,
             pin_id: pt.id,
             lat: pt.lat,
@@ -1355,15 +1231,17 @@ def _render_map_html(
           }})
         }});
         const data = await resp.json().catch(() => ({{}}));
-        const msgText = String(data.message || data.error || "");
-        const isNotFound = /not found|រកមិនឃើញ/i.test(msgText);
-
-        if ((resp.ok && data.ok) || isNotFound) {{
-          removePinFromLocalState(pt);
-          showToast(isNotFound ? "បានដក Pin ចេញពីផែនទី" : (data.message || "បានលុប Pin"));
+        if (resp.ok && data.ok) {{
+          allPoints = allPoints.filter((item) => item !== pt);
+          selectedIdx = Math.max(0, Math.min(selectedIdx, allPoints.length - 1));
+          if (allPoints.length === 0) {{
+            cancelDirections(true);
+          }}
+          renderMap(false, false);
+          showToast(data.message || "បានលុប Pin ចេញពី Database និង Map");
         }} else {{
           if (btn) btn.disabled = false;
-          showToast(msgText || "មិនអាចលុប Pin បានទេ");
+          showToast(data.message || data.error || "មិនអាចលុប Pin បានទេ");
         }}
       }} catch (err) {{
         if (btn) btn.disabled = false;
@@ -1374,21 +1252,16 @@ def _render_map_html(
     async function clearAllPins() {{
       if (allPoints.length === 0) return;
       if (!window.confirm("តើអ្នកចង់លុប Pin ទាំងអស់របស់ User (ពី DB) មែនទេ?")) return;
-      let uidToSend = TARGET_USER_ID || (allPoints[0] && allPoints[0].user_id) || 0;
-      if (uidToSend >= {DRAFT_TEMP_USER_BASE}) {{
-        uidToSend = uidToSend - {DRAFT_TEMP_USER_BASE};
-      }}
+      const uidToSend = TARGET_USER_ID || (allPoints[0] && allPoints[0].user_id) || 0;
       const resp = await fetch("/api/clear-pins", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{
-          user_id: uidToSend,
-          mode: MAP_MODE
+          user_id: uidToSend
         }})
       }});
       const data = await resp.json().catch(() => ({{}}));
       if (resp.ok && data.ok) {{
-        setClearedAllActive(true);
         allPoints = [];
         selectedIdx = 0;
         selectedDateFilter = "ALL";
@@ -1425,19 +1298,7 @@ def build_map(
         out_file = maps_dir / "map_all.html"
 
     points = _load_locations_from_db(user_id=user_id, db_path=db_file)
-    is_draft_preview = (
-        user_id is not None and int(user_id) >= DRAFT_TEMP_USER_BASE
-    )
-    real_user_id = (
-        int(user_id) - DRAFT_TEMP_USER_BASE if is_draft_preview and user_id is not None else None
-    )
-
-    html_content = _render_map_html(
-        points=points,
-        user_id=user_id,
-        is_draft_preview=is_draft_preview,
-        real_user_id=real_user_id,
-    )
+    html_content = _render_map_html(points=points, user_id=user_id)
     out_file.write_text(html_content, encoding="utf-8")
     return out_file
 
