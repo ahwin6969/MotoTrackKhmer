@@ -167,7 +167,7 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
 
 
 def extract_pin_count_from_map_file(map_file: Path) -> int | None:
-    """ព្យាយាមរាប់ចំនួន Pin ដែលបង្ហាញពិតប្រាកដក្នុងឯកសារ HTML Map។"""
+    """រាប់ចំនួន Pin សរុបទាំងអស់ដែលមានក្នុងឯកសារ HTML Map (មិនមែនរាប់តែថ្ងៃចុងក្រោយទេ)"""
     if not map_file.exists():
         return None
     try:
@@ -175,7 +175,12 @@ def extract_pin_count_from_map_file(map_file: Path) -> int | None:
     except Exception:
         return None
 
-    # ប្រសិនបើមាន data attribute ឬ JSON array pins
+    # ១. ស្វែងរកតួលេខសរុបពី Dropdown "ថ្ងៃទាំងអស់ (12 Pin)"
+    all_days_match = re.search(r"ថ្ងៃទាំងអស់\s*\(\s*(\d+)\s*Pin\s*\)", content)
+    if all_days_match:
+        return int(all_days_match.group(1))
+
+    # ២. ស្វែងរកពី Const PINS array (បើមាន)
     pins_array_match = re.search(r"const\s+PINS\s*=\s*(\[[\s\S]*?\]);", content)
     if pins_array_match:
         raw_arr = pins_array_match.group(1)
@@ -183,12 +188,12 @@ def extract_pin_count_from_map_file(map_file: Path) -> int | None:
         if lat_hits:
             return len(lat_hits)
 
-    # រាប់ចំនួន L.marker ឬ L.circleMarker
+    # ៣. រាប់ចំនួន L.marker ឬ L.circleMarker ទាំងអស់ក្នុង Map
     markers = re.findall(r"\bL\.(?:circleMarker|marker)\s*\(", content)
     if markers:
         return len(markers)
 
-    # រាប់ចំនួន "នៅសល់៖ X Pin" ប្រសិនបើមានក្នុង HTML
+    # ៤. រាប់ឃ្លា "នៅសល់៖ X Pin" ករណីគ្មាន Dropdown
     rem_match = re.search(r"នៅសល់[៖:]\s*(\d+)\s*Pin", content)
     if rem_match:
         return int(rem_match.group(1))
@@ -552,7 +557,6 @@ def delete_single_pin_from_db(
                     )
                     deleted = int(cursor.rowcount)
 
-                # សម្អាតជួរស្ទួនដែលជិតគ្នាខ្លាំងនៅទីតាំងដដែល (បើមាន) ដើម្បីកុំឱ្យសល់ Pin ដដែល
                 if deleted > 0:
                     cursor.execute(
                         """
