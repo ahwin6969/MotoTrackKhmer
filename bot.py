@@ -205,7 +205,7 @@ def clear_map_displayed_pin_count(user_id: int) -> None:
 
 
 def get_map_pin_count(user_id: int) -> int:
-    """ទាញចំនួន Pin ជាក់ស្តែងដែល Map បង្ហាញ"""
+    """ទាញចំនួន Pin ជាក់ស្តែងដែលនៅសល់ក្នុង Map (បន្ទាប់ពី Remove Pin ដែលលាក់រួច)"""
     try:
         from export_map_4 import get_displayable_pin_count
         return get_displayable_pin_count(user_id=user_id, db_path=DB_PATH)
@@ -592,7 +592,7 @@ def delete_single_pin_from_db(
 
     if deleted > 0:
         clear_map_displayed_pin_count(user_id)
-    return deleted > 0, _count_valid_db_pins(user_id)
+    return deleted > 0, get_map_pin_count(user_id)
 
 
 def delete_user_pins(user_id: int) -> int:
@@ -933,6 +933,74 @@ def api_map_pin_count():
         return jsonify({"ok": True, "ignored": True}), 200
     set_map_displayed_pin_count(uid, cnt)
     return jsonify({"ok": True, "user_id": uid, "map_total_pins": cnt}), 200
+
+
+@flask_app.route("/api/sync-removed-pins", methods=["POST"])
+def api_sync_removed_pins():
+    """Remove Pin ដែលត្រូវបានលាក់/លុបលើ Map ចេញពី SQLite ជាផ្លូវការ ហើយត្រឡប់ចំនួនពិត"""
+    data = request.get_json(silent=True) or {}
+    raw_user_id = data.get("user_id")
+    clear_all = bool(data.get("clear_all", False))
+    removed_pins = data.get("removed_pins") or []
+
+    if raw_user_id is None:
+        return jsonify({"ok": False, "error": "missing user_id"}), 400
+    try:
+        uid = int(raw_user_id)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "invalid user_id"}), 400
+
+    if uid <= 0 or uid >= DRAFT_TEMP_USER_BASE:
+        return jsonify({"ok": True, "ignored": True}), 200
+
+    removed_count = 0
+    if clear_all:
+        removed_count = delete_user_pins(uid)
+    elif isinstance(removed_pins, list):
+        for item in removed_pins:
+            if not isinstance(item, dict):
+                continue
+            pin_id = None
+            if item.get("id") is not None and str(item.get("id")).strip() != "":
+                try:
+                    pin_id = int(item.get("id"))
+                except (TypeError, ValueError):
+                    pin_id = None
+
+            lat = None
+            lon = None
+            if item.get("lat") is not None and item.get("lon") is not None:
+                try:
+                    lat = float(item.get("lat"))
+                    lon = float(item.get("lon"))
+                except (TypeError, ValueError):
+                    lat = None
+                    lon = None
+
+            ts_clean = str(item.get("timestamp") or "").strip() or None
+            ok_del, _ = delete_single_pin_from_db(
+                user_id=uid,
+                pin_id=pin_id,
+                lat=lat,
+                lon=lon,
+                timestamp_str=ts_clean,
+            )
+            if ok_del:
+                removed_count += 1
+
+    remaining_pins = get_map_pin_count(uid)
+    set_map_displayed_pin_count(uid, remaining_pins)
+    if removed_count > 0:
+        rebuild_user_map_sync(uid)
+
+    return jsonify(
+        {
+            "ok": True,
+            "user_id": uid,
+            "removed_count": removed_count,
+            "remaining_pins": remaining_pins,
+        }
+    ), 200
 
 
 @flask_app.route("/api/delete-pin", methods=["POST"])
