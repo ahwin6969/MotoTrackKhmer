@@ -9,30 +9,6 @@ DEFAULT_MAPS_DIR = Path(os.environ.get("MAPS_DIR", "/var/data/maps"))
 DRAFT_TEMP_USER_BASE = 8888800000
 
 
-def get_displayable_points(user_id: int | None, db_path: Path) -> list[dict]:
-    """ទាញ និងត្រង Pin ដែលមានកូអរដោនេត្រឹមត្រូវពី Database"""
-    raw_points = _load_locations_from_db(user_id=user_id, db_path=db_path)
-
-    valid_points: list[dict] = []
-    for pt in raw_points:
-        lat = pt.get("lat")
-        lon = pt.get("lon")
-        if lat is None or lon is None:
-            continue
-        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-            continue
-        if lat == 0.0 and lon == 0.0:
-            continue
-        valid_points.append(pt)
-
-    return valid_points
-
-
-def get_displayable_pin_count(user_id: int | None, db_path: Path) -> int:
-    """រាប់ចំនួន Pin ជាក់ស្តែងដែលនៅសល់ក្នុង Database សម្រាប់ Map"""
-    return len(get_displayable_points(user_id=user_id, db_path=db_path))
-
-
 def _load_locations_from_db(
     user_id: int | None,
     db_path: Path,
@@ -674,39 +650,6 @@ def _render_map_html(
     }}
 
     let allPoints = filterOutDeletedPins(INITIAL_POINTS);
-
-    async function syncHiddenPinsToServer() {{
-      if (!TARGET_USER_ID || TARGET_USER_ID <= 0 || TARGET_USER_ID >= {DRAFT_TEMP_USER_BASE}) return;
-      const deletedSet = loadDeletedPinSet();
-      const clearedAll = isClearedAllActive();
-      if (!clearedAll && deletedSet.size === 0) return;
-
-      const hiddenPoints = Array.isArray(INITIAL_POINTS)
-        ? INITIAL_POINTS.filter((pt) => clearedAll || isPointDeleted(pt, deletedSet))
-        : [];
-
-      try {{
-        const resp = await fetch("/api/sync-removed-pins", {{
-          method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{
-            user_id: TARGET_USER_ID,
-            clear_all: clearedAll,
-            removed_pins: hiddenPoints.map((pt) => ({{
-              id: pt.id,
-              lat: pt.lat,
-              lon: pt.lon,
-              timestamp: pt.timestamp
-            }}))
-          }})
-        }});
-        if (resp.ok) {{
-          removeStorageItem(DELETED_STORAGE_KEY);
-          removeStorageItem(CLEARED_ALL_KEY);
-        }}
-      }} catch (_) {{}}
-    }}
-
     let selectedDateFilter = "ALL";
     let selectedIdx = Math.max(0, allPoints.length - 1);
     let myLatLng = null;
@@ -1382,7 +1325,6 @@ def _render_map_html(
         cancelDirections(true);
       }}
       renderMap(false, false);
-      syncHiddenPinsToServer();
     }}
 
     async function deleteSelectedPin() {{
@@ -1424,8 +1366,8 @@ def _render_map_html(
           showToast(msgText || "មិនអាចលុប Pin បានទេ");
         }}
       }} catch (err) {{
-        removePinFromLocalState(pt);
-        showToast("បានលុប Pin ពីផែនទី");
+        if (btn) btn.disabled = false;
+        showToast("មានបញ្ហាបណ្ដាញពេលលុប Pin");
       }}
     }}
 
@@ -1452,12 +1394,10 @@ def _render_map_html(
         selectedDateFilter = "ALL";
         cancelDirections(true);
         renderMap(false, false);
-        syncHiddenPinsToServer();
         showToast(data.message || "បានលុប Pin ទាំងអស់");
       }}
     }}
 
-    syncHiddenPinsToServer();
     renderMap(false, false);
     startLiveUserArrow();
   </script>
@@ -1484,7 +1424,7 @@ def build_map(
     else:
         out_file = maps_dir / "map_all.html"
 
-    points = get_displayable_points(user_id=user_id, db_path=db_file)
+    points = _load_locations_from_db(user_id=user_id, db_path=db_file)
     is_draft_preview = (
         user_id is not None and int(user_id) >= DRAFT_TEMP_USER_BASE
     )
