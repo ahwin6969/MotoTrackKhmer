@@ -167,7 +167,6 @@ def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | No
 
 
 def get_all_broadcast_user_ids(only_active: bool = False) -> list[int]:
-    """ទាញយកបញ្ជី User IDs ទាំងអស់ពី subscriptions និង locations (កាត់ Pool/Draft ចេញ)។"""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -317,7 +316,7 @@ def delete_draft_pin_from_db(
         try:
             cursor = conn.cursor()
             deleted = 0
-            if pin_id is not None:
+            if pin_id is not None and pin_id > 0:
                 cursor.execute(
                     "DELETE FROM seed_drafts WHERE id = ? AND target_user_id = ?",
                     (pin_id, target_user_id),
@@ -332,8 +331,8 @@ def delete_draft_pin_from_db(
                         WHERE id = (
                             SELECT id FROM seed_drafts
                             WHERE target_user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                               AND timestamp = ?
                             ORDER BY id DESC
                             LIMIT 1
@@ -350,8 +349,8 @@ def delete_draft_pin_from_db(
                         WHERE id = (
                             SELECT id FROM seed_drafts
                             WHERE target_user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                             ORDER BY id DESC
                             LIMIT 1
                         )
@@ -464,7 +463,7 @@ def delete_single_pin_from_db(
             cursor = conn.cursor()
             deleted = 0
 
-            if pin_id is not None:
+            if pin_id is not None and pin_id > 0:
                 cursor.execute(
                     "DELETE FROM locations WHERE id = ? AND user_id = ?",
                     (pin_id, user_id),
@@ -479,8 +478,8 @@ def delete_single_pin_from_db(
                         WHERE id = (
                             SELECT id FROM locations
                             WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                               AND timestamp = ?
                             ORDER BY id DESC
                             LIMIT 1
@@ -497,8 +496,8 @@ def delete_single_pin_from_db(
                         WHERE id = (
                             SELECT id FROM locations
                             WHERE user_id = ?
-                              AND ABS(latitude - ?) < 1e-6
-                              AND ABS(longitude - ?) < 1e-6
+                              AND ABS(latitude - ?) < 1e-4
+                              AND ABS(longitude - ?) < 1e-4
                             ORDER BY id DESC
                             LIMIT 1
                         )
@@ -843,9 +842,9 @@ def api_delete_pin():
     data = request.get_json(silent=True) or {}
     raw_user_id = data.get("user_id")
     mode = str(data.get("mode") or "live").strip().lower()
-    raw_pin_id = data.get("pin_id")
-    raw_lat = data.get("lat")
-    raw_lon = data.get("lon")
+    raw_pin_id = data.get("pin_id") if data.get("pin_id") is not None else data.get("id")
+    raw_lat = data.get("lat") if data.get("lat") is not None else data.get("latitude")
+    raw_lon = data.get("lon") if data.get("lon") is not None else data.get("longitude")
     timestamp_str = data.get("timestamp")
 
     if raw_user_id is None:
@@ -1512,6 +1511,7 @@ async def _send_approved_notification_to_user(
     days: int,
     new_until: datetime,
 ) -> bool:
+    await rebuild_user_map(target_user_id)
     rem, _, _ = get_user_location_stats(target_user_id)
     map_line = ""
     if rem > 0:
@@ -1524,7 +1524,7 @@ async def _send_approved_notification_to_user(
                 f"🎉 <b>គណនីរបស់អ្នកត្រូវបាន Approve រួចរាល់!</b>\n"
                 f"• សុពលភាព៖ <b>{days} days</b>\n"
                 f"• ផុតកំណត់នៅ៖ <code>{new_until:%Y-%m-%d %H:%M}</code> (ម៉ោងកម្ពុជា)\n"
-                f"• Pin ដែលនៅសល់៖ <b>{rem} Pin</b>{map_line}\n\n"
+                f"• Pin សរុបក្នុង Map៖ <b>{rem} Pin</b>{map_line}\n\n"
                 f"ឥឡូវអ្នកអាចចុច <b>📍 ផ្ញើទីតាំងបច្ចុប្បន្ន</b> ដើម្បីប្រើប្រាស់បានភ្លាម។"
             ),
             parse_mode="HTML",
@@ -1644,7 +1644,7 @@ async def trigger_db_backup(reason: str = "manual") -> tuple[bool, str]:
     async with _backup_lock:
         try:
             await asyncio.to_thread(backup_db_to_telegram, DB_PATH, reason, True)
-            return True, "បាន Backup Database ទៅ Telegram ដោយជោគជ័យ។"
+            return True, "បាន Backup Database ទៅ Telegram ដោយជោគជ័យ membrane"
         except Exception as exc:
             err_msg = f"បរាជ័យក្នុងការ Backup DB៖ {exc}"
             logger.error("[DB Backup Error] %s", err_msg)
@@ -2114,7 +2114,6 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 
 
 def _extract_broadcast_body(update: Update) -> str:
-    """ស្រង់សារពេញលេញបន្ទាប់ពី /broadcast ឬ /announce (រក្សាបន្ទាត់ថ្មីទាំងអស់)។"""
     if not update.message:
         return ""
     raw_text = update.message.text or update.message.caption or ""
@@ -2125,7 +2124,6 @@ def _extract_broadcast_body(update: Update) -> str:
 
 
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """រៀបចំសារដំណឹង ហើយបង្ហាញប៊ូតុងឱ្យ Admin ចុចផ្ញើទៅកាន់ Users ទាំងអស់។"""
     if not update.message or not update.effective_user:
         return
     if update.effective_user.id != ADMIN_USER_ID:
@@ -2189,7 +2187,6 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ដំណើរការផ្ញើសារជូនដំណឹងពិតប្រាកដពេល Admin ចុចប៊ូតុង។"""
     query = update.callback_query
     if not query or not query.from_user or not query.data:
         return
@@ -2286,7 +2283,6 @@ async def broadcast_callback_handler(update: Update, context: ContextTypes.DEFAU
 
 
 async def send_to_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ផ្ញើសារដោយផ្ទាល់ទៅកាន់ User ID ជាក់លាក់មួយ (សម្រាប់ Admin តេស្ត ឬឆ្លើយតប)។"""
     if not update.message or not update.effective_user:
         return
     if update.effective_user.id != ADMIN_USER_ID:
