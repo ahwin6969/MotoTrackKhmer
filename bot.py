@@ -205,26 +205,16 @@ def clear_map_displayed_pin_count(user_id: int) -> None:
 
 
 def get_map_pin_count(user_id: int) -> int:
-    """ទាញចំនួន Pin ដែល Map បង្ហាញ ('ថ្ងៃទាំងអស់') ប្រសិនបើធ្លាប់ Sync ពី Map؛ បើមិនទាន់ទេ រាប់ពី DB។"""
-    if int(user_id) in _map_displayed_pin_counts:
-        return int(_map_displayed_pin_counts[int(user_id)])
-
-    conn = get_db_connection()
+    """ទាញចំនួន Pin ជាក់ស្តែងដែល Map បង្ហាញ"""
     try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT displayed_pins FROM map_pin_stats WHERE user_id = ?",
-            (int(user_id),),
-        )
-        row = cursor.fetchone()
-        if row is not None and row[0] is not None:
-            val = max(0, int(row[0]))
-            _map_displayed_pin_counts[int(user_id)] = val
-            return val
-    finally:
-        conn.close()
-
-    return _count_valid_db_pins(user_id)
+        from export_map_4 import get_displayable_pin_count
+        return get_displayable_pin_count(user_id=user_id, db_path=DB_PATH)
+    except Exception:
+        try:
+            from map import get_displayable_pin_count
+            return get_displayable_pin_count(user_id=user_id, db_path=DB_PATH)
+        except Exception:
+            return _count_valid_db_pins(user_id)
 
 
 def get_user_location_stats(user_id: int) -> tuple[int, float | None, float | None]:
