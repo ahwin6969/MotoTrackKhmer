@@ -118,6 +118,13 @@ def _render_map_html(
       padding: 0;
       font-family: "Noto Sans Khmer", system-ui, -apple-system, sans-serif;
     }}
+    .leaflet-tile-pane {{
+      filter: contrast(1.06) saturate(1.05);
+    }}
+    .leaflet-tile {{
+      image-rendering: -webkit-optimize-contrast;
+      image-rendering: crisp-edges;
+    }}
     .user-arrow-wrap {{
       background: transparent;
       border: none;
@@ -603,26 +610,41 @@ def _render_map_html(
       ? [allPoints[allPoints.length - 1].lat, allPoints[allPoints.length - 1].lon]
       : [11.579165, 104.869469];
 
-    const map = L.map("map", {{ zoomControl: true }}).setView(initCenter, 15);
+    const map = L.map("map", {{
+      zoomControl: true,
+      zoomSnap: 1,
+      zoomDelta: 1,
+      wheelPxPerZoomLevel: 120
+    }}).setView(initCenter, 15);
 
-    // Default tile #1 = Esri World Street Map (no API key required)
     const tileConfigs = [
       {{
         name: "Esri World Street Map",
         url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
-        attr: "Tiles &copy; Esri"
+        attr: "Tiles &copy; Esri",
+        detectRetina: true
       }},
       {{
         name: "OpenStreetMap",
         url: "https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png",
-        attr: "&copy; OpenStreetMap contributors"
+        attr: "&copy; OpenStreetMap contributors",
+        detectRetina: true
       }}
     ];
     let currentTileIdx = 0;
-    let activeTileLayer = L.tileLayer(tileConfigs[0].url, {{
-      maxZoom: 19,
-      attribution: tileConfigs[0].attr
-    }}).addTo(map);
+
+    function createTileLayerFromConfig(cfg) {{
+      return L.tileLayer(cfg.url, {{
+        maxZoom: 19,
+        detectRetina: Boolean(cfg.detectRetina),
+        updateWhenIdle: false,
+        updateWhenZooming: true,
+        keepBuffer: 4,
+        attribution: cfg.attr
+      }});
+    }}
+
+    let activeTileLayer = createTileLayerFromConfig(tileConfigs[0]).addTo(map);
 
     function showToast(msg) {{
       const el = document.getElementById("toastMsg");
@@ -808,10 +830,7 @@ def _render_map_html(
       currentTileIdx = (currentTileIdx + 1) % tileConfigs.length;
       map.removeLayer(activeTileLayer);
       const cfg = tileConfigs[currentTileIdx];
-      activeTileLayer = L.tileLayer(cfg.url, {{
-        maxZoom: 19,
-        attribution: cfg.attr
-      }}).addTo(map);
+      activeTileLayer = createTileLayerFromConfig(cfg).addTo(map);
       showToast(`ផ្ទៃផែនទី៖ ${{cfg.name}}`);
     }}
 
@@ -1228,8 +1247,8 @@ def _render_map_html(
 
       directionLine = L.polyline(coords, {{
         color: "#059669",
-        weight: 4.5,
-        opacity: 0.92
+        weight: 5,
+        opacity: 0.95
       }})
         .bindTooltip("ផ្លូវតាមថ្នល់ពីទីតាំងអ្នកទៅ Pin")
         .addTo(map);
