@@ -605,7 +605,7 @@ def _render_map_html(
 
     const map = L.map("map", {{ zoomControl: true }}).setView(initCenter, 15);
 
-    // Default tile #1 = Esri World Street Map (matches image)
+    // Default tile #1 = Esri World Street Map (no API key required)
     const tileConfigs = [
       {{
         name: "Esri World Street Map",
@@ -613,9 +613,9 @@ def _render_map_html(
         attr: "Tiles &copy; Esri"
       }},
       {{
-        name: "CARTO Voyager",
-        url: "https://{{s}}.basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}{{r}}.png",
-        attr: "&copy; OpenStreetMap contributors &copy; CARTO"
+        name: "OpenStreetMap",
+        url: "https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png",
+        attr: "&copy; OpenStreetMap contributors"
       }}
     ];
     let currentTileIdx = 0;
