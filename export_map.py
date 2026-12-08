@@ -118,20 +118,13 @@ def _render_map_html(
       padding: 0;
       font-family: "Noto Sans Khmer", system-ui, -apple-system, sans-serif;
     }}
-    .leaflet-tile-pane {{
-      filter: contrast(1.06) saturate(1.05);
-    }}
-    .leaflet-tile {{
-      image-rendering: -webkit-optimize-contrast;
-      image-rendering: crisp-edges;
-    }}
     .user-arrow-wrap {{
       background: transparent;
       border: none;
     }}
     .user-arrow-badge {{
-      width: 38px;
-      height: 38px;
+      width: 42px;
+      height: 42px;
       border-radius: 50%;
       background: #111827;
       border: 3px solid #ffffff;
@@ -142,8 +135,8 @@ def _render_map_html(
       transition: transform 0.2s ease;
     }}
     .user-arrow-svg {{
-      width: 18px;
-      height: 18px;
+      width: 20px;
+      height: 20px;
       display: block;
     }}
     .teardrop-pin-wrap {{
@@ -151,8 +144,8 @@ def _render_map_html(
       border: none;
     }}
     .teardrop-pin-inner {{
-      width: 34px;
-      height: 42px;
+      width: 38px;
+      height: 46px;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -164,10 +157,10 @@ def _render_map_html(
     }}
     .pin-popup-card {{
       font-family: "Noto Sans Khmer", system-ui, -apple-system, sans-serif;
-      font-size: 13px;
-      line-height: 1.7;
+      font-size: 14px;
+      line-height: 1.75;
       color: #0f172a;
-      min-width: 185px;
+      min-width: 195px;
     }}
     .pin-popup-row {{
       margin: 2px 0;
@@ -177,15 +170,15 @@ def _render_map_html(
       background: #fef3c7;
       border: 1px solid #fde68a;
       border-radius: 6px;
-      padding: 2px 7px;
+      padding: 2px 8px;
       font-weight: 700;
       display: inline-block;
       margin: 3px 0;
     }}
     .top-controls {{
       position: fixed;
-      top: 12px;
-      right: 12px;
+      top: 14px;
+      right: 14px;
       z-index: 1000;
       display: flex;
       align-items: center;
@@ -196,8 +189,8 @@ def _render_map_html(
       color: #0f172a;
       border: 1px solid #cbd5e1;
       border-radius: 10px;
-      padding: 9px 14px;
-      font-size: 13px;
+      padding: 10px 15px;
+      font-size: 14px;
       font-weight: 700;
       cursor: pointer;
       box-shadow: 0 3px 10px rgba(15, 23, 42, 0.16);
@@ -212,10 +205,10 @@ def _render_map_html(
     }}
     .settings-panel {{
       position: fixed;
-      top: 58px;
-      right: 12px;
-      width: 356px;
-      max-width: calc(100vw - 24px);
+      top: 62px;
+      right: 14px;
+      width: 364px;
+      max-width: calc(100vw - 28px);
       max-height: calc(100vh - 210px);
       overflow-y: auto;
       z-index: 1001;
@@ -257,8 +250,8 @@ def _render_map_html(
       color: #0f172a;
       border: 1px solid #cbd5e1;
       border-radius: 8px;
-      padding: 7px 8px;
-      font-size: 12px;
+      padding: 8px 9px;
+      font-size: 12.5px;
       font-weight: 700;
       cursor: pointer;
       text-align: center;
@@ -270,7 +263,7 @@ def _render_map_html(
     }}
     .field-label {{
       display: block;
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 700;
       color: #334155;
       margin-top: 8px;
@@ -282,7 +275,7 @@ def _render_map_html(
       border-radius: 8px;
       border: 1px solid #cbd5e1;
       background: #f8fafc;
-      font-size: 12.5px;
+      font-size: 13px;
       font-weight: 600;
       color: #0f172a;
     }}
@@ -292,7 +285,7 @@ def _render_map_html(
       border: 1px solid #e2e8f0;
       border-radius: 10px;
       padding: 10px 12px;
-      font-size: 12.5px;
+      font-size: 13px;
       line-height: 1.7;
       color: #1e293b;
     }}
@@ -426,27 +419,27 @@ def _render_map_html(
     }}
     .db-footer {{
       margin-top: 8px;
-      font-size: 11.5px;
+      font-size: 12px;
       color: #475569;
     }}
     .legend-card {{
       position: fixed;
       bottom: 24px;
-      right: 12px;
+      right: 14px;
       z-index: 1000;
       background: rgba(255, 255, 255, 0.96);
       color: #0f172a;
       border-radius: 14px;
-      padding: 12px 14px;
+      padding: 12px 15px;
       box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
       border: 1px solid #e2e8f0;
-      font-size: 12.5px;
-      line-height: 1.65;
-      min-width: 215px;
+      font-size: 13px;
+      line-height: 1.7;
+      min-width: 225px;
     }}
     .legend-title {{
       font-weight: 700;
-      font-size: 13px;
+      font-size: 13.5px;
       margin-bottom: 8px;
       color: #0f172a;
     }}
@@ -469,16 +462,16 @@ def _render_map_html(
     .toast-msg {{
       position: fixed;
       bottom: 24px;
-      left: 12px;
+      left: 14px;
       z-index: 1200;
       background: #0f172a;
       color: #ffffff;
-      padding: 9px 13px;
+      padding: 10px 14px;
       border-radius: 10px;
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 600;
       display: none;
-      max-width: 300px;
+      max-width: 320px;
       box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
     }}
     .toast-msg.show {{
@@ -615,20 +608,18 @@ def _render_map_html(
       zoomSnap: 1,
       zoomDelta: 1,
       wheelPxPerZoomLevel: 120
-    }}).setView(initCenter, 15);
+    }}).setView(initCenter, 16);
 
     const tileConfigs = [
       {{
         name: "Esri World Street Map",
         url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
-        attr: "Tiles &copy; Esri",
-        detectRetina: true
+        attr: "Tiles &copy; Esri"
       }},
       {{
         name: "OpenStreetMap",
         url: "https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png",
-        attr: "&copy; OpenStreetMap contributors",
-        detectRetina: true
+        attr: "&copy; OpenStreetMap contributors"
       }}
     ];
     let currentTileIdx = 0;
@@ -636,9 +627,8 @@ def _render_map_html(
     function createTileLayerFromConfig(cfg) {{
       return L.tileLayer(cfg.url, {{
         maxZoom: 19,
-        detectRetina: Boolean(cfg.detectRetina),
+        tileSize: 256,
         updateWhenIdle: false,
-        updateWhenZooming: true,
         keepBuffer: 4,
         attribution: cfg.attr
       }});
@@ -889,8 +879,8 @@ def _render_map_html(
     function createUserArrowIcon(angleDeg) {{
       return L.divIcon({{
         className: "user-arrow-wrap",
-        iconSize: [38, 38],
-        iconAnchor: [19, 19],
+        iconSize: [42, 42],
+        iconAnchor: [21, 21],
         html:
           `<div class="user-arrow-badge" style="transform: rotate(${{angleDeg.toFixed(1)}}deg);">` +
           `<svg class="user-arrow-svg" viewBox="0 0 24 24" fill="#ffffff" aria-hidden="true">` +
@@ -1003,12 +993,12 @@ def _render_map_html(
 
       return L.divIcon({{
         className: "teardrop-pin-wrap",
-        iconSize: [34, 42],
-        iconAnchor: [17, 40],
-        popupAnchor: [0, -38],
+        iconSize: [38, 46],
+        iconAnchor: [19, 44],
+        popupAnchor: [0, -42],
         html:
           `<div class="teardrop-pin-inner${{selClass}}">` +
-          `<svg width="32" height="40" viewBox="0 0 32 40" xmlns="http://www.w3.org/2000/svg">` +
+          `<svg width="36" height="44" viewBox="0 0 32 40" xmlns="http://www.w3.org/2000/svg">` +
           `<path d="M16 1.5C8.544 1.5 2.5 7.544 2.5 15c0 10.125 13.5 23.5 13.5 23.5S29.5 25.125 29.5 15c0-7.456-6.044-13.5-13.5-13.5z" fill="${{fillColor}}" stroke="${{strokeColor}}" stroke-width="${{strokeWidth}}"/>` +
           `<circle cx="16" cy="11.5" r="3.6" fill="${{iconPersonFill}}"/>` +
           `<path d="M9.8 20.6c0-3.1 2.8-5.1 6.2-5.1s6.2 2 6.2 5.1v0.8H9.8v-0.8z" fill="${{iconPersonFill}}"/>` +
@@ -1326,7 +1316,7 @@ def _render_map_html(
       const val = parseInt(document.getElementById("pinSeqSelect").value, 10);
       if (!Number.isNaN(val) && val >= 0 && val < points.length) {{
         selectedIdx = val;
-        map.setView([points[val].lat, points[val].lon], Math.max(map.getZoom(), 15));
+        map.setView([points[val].lat, points[val].lon], Math.max(map.getZoom(), 16));
         renderMap(false, true);
         if (showDirectionOnMap) {{
           drawMapDirections();
