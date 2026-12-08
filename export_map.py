@@ -116,7 +116,12 @@ def _render_map_html(
       width: 100%;
       margin: 0;
       padding: 0;
+      background: #eef3f6;
       font-family: "Noto Sans Khmer", system-ui, -apple-system, sans-serif;
+    }}
+    /* Calm, eye-friendly street & area clarity without harsh glare */
+    .leaflet-tile-pane {{
+      filter: contrast(1.04) saturate(0.86) brightness(0.985);
     }}
     .user-arrow-wrap {{
       background: transparent;
@@ -610,16 +615,17 @@ def _render_map_html(
       wheelPxPerZoomLevel: 120
     }}).setView(initCenter, 16);
 
+    // Calm, clear street & area layers without API key errors
     const tileConfigs = [
       {{
-        name: "Esri World Street Map",
+        name: "ផ្លូវ & តំបន់ច្បាស់ (Esri Street)",
         url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
         attr: "Tiles &copy; Esri"
       }},
       {{
-        name: "OpenStreetMap",
-        url: "https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png",
-        attr: "&copy; OpenStreetMap contributors"
+        name: "តំបន់ & ផ្លូវត្រជាក់ភ្នែក (Esri Topo)",
+        url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
+        attr: "Tiles &copy; Esri"
       }}
     ];
     let currentTileIdx = 0;
