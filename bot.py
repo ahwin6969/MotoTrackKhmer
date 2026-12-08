@@ -212,6 +212,27 @@ def get_all_broadcast_user_ids(only_active: bool = False) -> list[int]:
         conn.close()
 
 
+def get_all_map_user_ids() -> list[int]:
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        user_ids: set[int] = set()
+
+        cursor.execute("SELECT user_id FROM subscriptions WHERE user_id IS NOT NULL")
+        for row in cursor.fetchall():
+            user_ids.add(int(row[0]))
+
+        cursor.execute("SELECT DISTINCT user_id FROM locations WHERE user_id IS NOT NULL")
+        for row in cursor.fetchall():
+            user_ids.add(int(row[0]))
+
+        user_ids.add(PREMIUM_POOL_USER_ID)
+        user_ids.add(SUPER_POOL_USER_ID)
+        return sorted(user_ids)
+    finally:
+        conn.close()
+
+
 def get_pool_pin_counts() -> tuple[int, int]:
     conn = get_db_connection()
     try:
@@ -2064,6 +2085,41 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
+async def rebuild_all_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+
+    user_ids = get_all_map_user_ids()
+    if not user_ids:
+        await update.message.reply_text(
+            "⚠️ រកមិនឃើញ User ID ណាមួយក្នុង Database ដើម្បី Rebuild Map ទេ។",
+            protect_content=True,
+        )
+        return
+
+    status_msg = await update.message.reply_text(
+        f"⏳ កំពុង Rebuild ផែនទីឱ្យ User ទាំងអស់ចំនួន <b>{len(user_ids)}</b> គណនី...",
+        parse_mode="HTML",
+        protect_content=True,
+    )
+
+    ok_count = 0
+    for uid in user_ids:
+        try:
+            await rebuild_user_map(uid)
+            ok_count += 1
+        except Exception as exc:
+            logger.warning("Failed to rebuild map for user_id=%s: %s", uid, exc)
+
+    await status_msg.edit_text(
+        f"✅ <b>Rebuild ផែនទីរួចរាល់!</b>\n"
+        f"• បានបង្កើតថ្មី៖ <b>{ok_count} / {len(user_ids)}</b> ផែនទី",
+        parse_mode="HTML",
+    )
+
+
 async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
@@ -2548,6 +2604,7 @@ def main() -> None:
     application.add_handler(CommandHandler("collect_pins", collect_pins_command))
     application.add_handler(CommandHandler("seed_user", seed_user_command))
     application.add_handler(CommandHandler("backup", backup_command))
+    application.add_handler(CommandHandler("rebuild_all", rebuild_all_command))
     application.add_handler(CallbackQueryHandler(note_callback_handler, pattern=r"^note:"))
     application.add_handler(CallbackQueryHandler(admin_callback_handler, pattern=r"^adm:"))
     application.add_handler(CallbackQueryHandler(broadcast_callback_handler, pattern=r"^bcast:"))
