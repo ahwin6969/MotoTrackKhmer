@@ -605,6 +605,7 @@ def _render_map_html(
 
     const map = L.map("map", {{ zoomControl: true }}).setView(initCenter, 15);
 
+    // Default tile #1 = Esri World Street Map (matches image 2)
     const tileConfigs = [
       {{
         url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
@@ -638,7 +639,6 @@ def _render_map_html(
         .replace(/'/g, "&#39;");
     }}
 
-    // DB stores Cambodia local time (UTC+7) in "YYYY-MM-DD HH:MM:SS"
     function parseKhDateTime(ts) {{
       if (!ts) return null;
       const raw = String(ts).trim();
@@ -722,7 +722,6 @@ def _render_map_html(
       allOpt.textContent = `ថ្ងៃទាំងអស់ (${{allPoints.length}} Pin)`;
       sel.appendChild(allOpt);
 
-      // Order: ថ្ងៃច័ន្ទ .. ថ្ងៃអាទិត្យ
       const orderedDays = [
         "ថ្ងៃច័ន្ទ",
         "ថ្ងៃអង្គារ",
@@ -1020,7 +1019,6 @@ def _render_map_html(
       return raw;
     }}
 
-    // Shows ONLY: date, booking fare, time, weekday
     function buildPinPopupHtml(pt) {{
       const dateStr = formatDateOnly(pt.timestamp);
       const timeStr = formatTimeOnly(pt.timestamp);
