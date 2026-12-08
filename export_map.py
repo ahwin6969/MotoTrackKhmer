@@ -605,15 +605,17 @@ def _render_map_html(
 
     const map = L.map("map", {{ zoomControl: true }}).setView(initCenter, 15);
 
-    // Default tile #1 = Esri World Street Map (matches image 2)
+    // Default tile #1 = Esri World Street Map (matches image)
     const tileConfigs = [
       {{
+        name: "Esri World Street Map",
         url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}",
         attr: "Tiles &copy; Esri"
       }},
       {{
-        url: "https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png",
-        attr: "&copy; OpenStreetMap contributors"
+        name: "CARTO Voyager",
+        url: "https://{{s}}.basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}{{r}}.png",
+        attr: "&copy; OpenStreetMap contributors &copy; CARTO"
       }}
     ];
     let currentTileIdx = 0;
@@ -810,7 +812,7 @@ def _render_map_html(
         maxZoom: 19,
         attribution: cfg.attr
       }}).addTo(map);
-      showToast("បានប្ដូរផ្ទៃផែនទី");
+      showToast(`ផ្ទៃផែនទី៖ ${{cfg.name}}`);
     }}
 
     function computeBearingDeg(fromLatLng, toLatLng) {{
