@@ -123,28 +123,44 @@ def _render_map_html(
       border: none;
     }}
     .user-arrow-badge {{
-      width: 36px;
-      height: 36px;
+      width: 38px;
+      height: 38px;
       border-radius: 50%;
-      background: #ffffff;
-      border: 2.5px solid #2563eb;
-      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.3);
+      background: #111827;
+      border: 3px solid #ffffff;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.35);
       display: flex;
       align-items: center;
       justify-content: center;
       transition: transform 0.2s ease;
     }}
     .user-arrow-svg {{
-      width: 21px;
-      height: 21px;
+      width: 18px;
+      height: 18px;
       display: block;
+    }}
+    .teardrop-pin-wrap {{
+      background: transparent;
+      border: none;
+    }}
+    .teardrop-pin-inner {{
+      width: 34px;
+      height: 42px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: transform 0.15s ease;
+    }}
+    .teardrop-pin-inner.selected {{
+      transform: scale(1.16);
+      filter: drop-shadow(0 0 5px rgba(37, 99, 235, 0.85));
     }}
     .pin-popup-card {{
       font-family: "Noto Sans Khmer", system-ui, -apple-system, sans-serif;
-      font-size: 12.5px;
-      line-height: 1.65;
+      font-size: 13px;
+      line-height: 1.7;
       color: #0f172a;
-      min-width: 175px;
+      min-width: 185px;
     }}
     .pin-popup-row {{
       margin: 2px 0;
@@ -193,7 +209,7 @@ def _render_map_html(
       right: 12px;
       width: 356px;
       max-width: calc(100vw - 24px);
-      max-height: calc(100vh - 185px);
+      max-height: calc(100vh - 210px);
       overflow-y: auto;
       z-index: 1001;
       background: #ffffff;
@@ -408,41 +424,44 @@ def _render_map_html(
     }}
     .legend-card {{
       position: fixed;
-      bottom: 14px;
+      bottom: 24px;
       right: 12px;
       z-index: 1000;
       background: rgba(255, 255, 255, 0.96);
       color: #0f172a;
       border-radius: 14px;
-      padding: 10px 12px;
+      padding: 12px 14px;
       box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
       border: 1px solid #e2e8f0;
-      font-size: 12px;
-      line-height: 1.55;
-      min-width: 205px;
+      font-size: 12.5px;
+      line-height: 1.65;
+      min-width: 215px;
     }}
     .legend-title {{
       font-weight: 700;
-      font-size: 12.5px;
-      margin-bottom: 6px;
+      font-size: 13px;
+      margin-bottom: 8px;
+      color: #0f172a;
     }}
     .legend-item {{
       display: flex;
       align-items: center;
-      gap: 8px;
-      margin: 3px 0;
+      gap: 9px;
+      margin: 4px 0;
     }}
-    .dot {{
-      width: 12px;
-      height: 12px;
+    .legend-badge-icon {{
+      width: 22px;
+      height: 22px;
       border-radius: 50%;
-      display: inline-block;
-      border: 1.5px solid #334155;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       flex-shrink: 0;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
     }}
     .toast-msg {{
       position: fixed;
-      bottom: 14px;
+      bottom: 24px;
       left: 12px;
       z-index: 1200;
       background: #0f172a;
@@ -476,7 +495,10 @@ def _render_map_html(
       <button class="tool-btn" onclick="cycleTileLayer()">🎯 ផ្ទៃផែនទី</button>
     </div>
 
-    <label class="field-label" for="dateFilterSelect">📅 តម្រងថ្ងៃ (UTC+7)</label>
+    <label class="field-label" for="weekdayFilterSelect">🗓️ តម្រងថ្ងៃនៃសប្តាហ៍</label>
+    <select id="weekdayFilterSelect" class="seq-select" onchange="onWeekdayFilterChange()"></select>
+
+    <label class="field-label" for="dateFilterSelect">📅 តម្រងកាលបរិច្ឆេទ (UTC+7)</label>
     <select id="dateFilterSelect" class="seq-select" onchange="onDateFilterChange()"></select>
 
     <label class="field-label" for="pinSeqSelect">📍 ជ្រើសលំដាប់ Pin</label>
@@ -508,10 +530,22 @@ def _render_map_html(
 
   <div class="legend-card">
     <div class="legend-title">ពន្យល់ពណ៌តាមពេលវេលា (UTC+7)</div>
-    <div class="legend-item"><span class="dot" style="background:#ffffff;"></span> 6:00 AM – 11:59 AM</div>
-    <div class="legend-item"><span class="dot" style="background:#facc15;"></span> 12:00 PM – 3:59 PM</div>
-    <div class="legend-item"><span class="dot" style="background:#cbd5e1;"></span> 4:00 PM – 5:59 PM</div>
-    <div class="legend-item"><span class="dot" style="background:#111827;"></span> 6:00 PM – 5:59 AM</div>
+    <div class="legend-item">
+      <span class="legend-badge-icon" style="background:#ffffff; border:1.5px solid #cbd5e1; color:#1e293b;">👤</span>
+      <span>6:00 AM – 11:59 AM</span>
+    </div>
+    <div class="legend-item">
+      <span class="legend-badge-icon" style="background:#facc15; border:1.5px solid #eab308; color:#1e293b;">👤</span>
+      <span>12:00 PM – 3:59 PM</span>
+    </div>
+    <div class="legend-item">
+      <span class="legend-badge-icon" style="background:#cbd5e1; border:1.5px solid #94a3b8; color:#1e293b;">👤</span>
+      <span>4:00 PM – 5:59 PM</span>
+    </div>
+    <div class="legend-item">
+      <span class="legend-badge-icon" style="background:#111827; border:1.5px solid #111827; color:#ffffff;">👤</span>
+      <span>6:00 PM – 5:59 AM</span>
+    </div>
   </div>
 
   <div id="toastMsg" class="toast-msg"></div>
@@ -522,6 +556,16 @@ def _render_map_html(
     crossorigin=""
   ></script>
   <script>
+    const KHMER_WEEKDAYS = [
+      "ថ្ងៃអាទិត្យ",
+      "ថ្ងៃច័ន្ទ",
+      "ថ្ងៃអង្គារ",
+      "ថ្ងៃពុធ",
+      "ថ្ងៃព្រហស្បតិ៍",
+      "ថ្ងៃសុក្រ",
+      "ថ្ងៃសៅរ៍"
+    ];
+
     function resolveInitialUserId(fallbackUid, pts) {{
       if (fallbackUid && fallbackUid > 0) {{
         return Number(fallbackUid);
@@ -542,6 +586,7 @@ def _render_map_html(
     const TARGET_USER_ID = resolveInitialUserId({int(effective_target_uid)}, INITIAL_POINTS);
 
     let allPoints = Array.isArray(INITIAL_POINTS) ? INITIAL_POINTS.slice() : [];
+    let selectedWeekdayFilter = "ALL";
     let selectedDateFilter = "ALL";
     let selectedIdx = Math.max(0, allPoints.length - 1);
     let myLatLng = null;
@@ -593,72 +638,124 @@ def _render_map_html(
         .replace(/'/g, "&#39;");
     }}
 
-    function parseTimestamp(ts) {{
+    // DB stores Cambodia local time (UTC+7) in "YYYY-MM-DD HH:MM:SS"
+    function parseKhDateTime(ts) {{
       if (!ts) return null;
       const raw = String(ts).trim();
-      const isoCandidate = raw.includes("T") ? raw : raw.replace(" ", "T");
-      const hasTimezone = /(?:Z|[+-]\d{{2}}:?\d{{2}})$/i.test(isoCandidate);
-      const d = new Date(hasTimezone ? isoCandidate : `${{isoCandidate}}+07:00`);
-      if (!Number.isNaN(d.getTime())) return d;
-      const fallback = new Date(raw.replace(" ", "T"));
-      return Number.isNaN(fallback.getTime()) ? null : fallback;
+      const m = raw.match(/(\d{{4}})-(\d{{2}})-(\d{{2}})(?:[T ](\d{{1,2}}):(\d{{2}})(?::(\d{{2}}))?)?/);
+      if (!m) return null;
+      const year = parseInt(m[1], 10);
+      const month = parseInt(m[2], 10) - 1;
+      const day = parseInt(m[3], 10);
+      const hour = m[4] ? parseInt(m[4], 10) : 12;
+      const minute = m[5] ? parseInt(m[5], 10) : 0;
+      const second = m[6] ? parseInt(m[6], 10) : 0;
+      return new Date(year, month, day, hour, minute, second);
     }}
 
-    function getUtc7ShiftedDate(ts) {{
-      const d = parseTimestamp(ts);
-      if (!d) return null;
-      return new Date(d.getTime() + 7 * 60 * 60 * 1000);
-    }}
-
-    function formatDateOnlyUtc7(ts) {{
-      const shifted = getUtc7ShiftedDate(ts);
-      if (shifted) {{
-        const y = shifted.getUTCFullYear();
-        const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
-        const day = String(shifted.getUTCDate()).padStart(2, "0");
+    function formatDateOnly(ts) {{
+      const d = parseKhDateTime(ts);
+      if (d) {{
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, "0");
+        const day = String(d.getDate()).padStart(2, "0");
         return `${{y}}-${{m}}-${{day}}`;
       }}
       const match = String(ts || "").match(/(\d{{4}}-\d{{2}}-\d{{2}})/);
       return match ? match[1] : "-";
     }}
 
-    function formatTimeOnlyUtc7(ts) {{
-      const shifted = getUtc7ShiftedDate(ts);
-      if (shifted) {{
-        const hh = String(shifted.getUTCHours()).padStart(2, "0");
-        const mm = String(shifted.getUTCMinutes()).padStart(2, "0");
-        const ss = String(shifted.getUTCSeconds()).padStart(2, "0");
+    function formatTimeOnly(ts) {{
+      const d = parseKhDateTime(ts);
+      if (d) {{
+        const hh = String(d.getHours()).padStart(2, "0");
+        const mm = String(d.getMinutes()).padStart(2, "0");
+        const ss = String(d.getSeconds()).padStart(2, "0");
         return `${{hh}}:${{mm}}:${{ss}}`;
       }}
       const match = String(ts || "").match(/(\d{{1,2}}:\d{{2}}(?::\d{{2}})?)/);
       return match ? match[1] : "-";
     }}
 
-    function getDateKeyUtc7(ts) {{
-      const dStr = formatDateOnlyUtc7(ts);
-      return dStr === "-" ? "" : dStr;
+    function formatWeekdayKh(ts) {{
+      const d = parseKhDateTime(ts);
+      if (!d) return "-";
+      return KHMER_WEEKDAYS[d.getDay()] || "-";
     }}
 
-    function getHourUtc7(ts) {{
-      const shifted = getUtc7ShiftedDate(ts);
-      if (shifted) {{
-        return shifted.getUTCHours();
-      }}
+    function getHourLocal(ts) {{
+      const d = parseKhDateTime(ts);
+      if (d) return d.getHours();
       const match = String(ts || "").match(/\b(\d{{1,2}}):\d{{2}}/);
       return match ? parseInt(match[1], 10) : 12;
     }}
 
     function getFilteredPoints() {{
-      if (selectedDateFilter === "ALL") return allPoints;
-      return allPoints.filter((pt) => getDateKeyUtc7(pt.timestamp) === selectedDateFilter);
+      return allPoints.filter((pt) => {{
+        if (selectedWeekdayFilter !== "ALL") {{
+          if (formatWeekdayKh(pt.timestamp) !== selectedWeekdayFilter) return false;
+        }}
+        if (selectedDateFilter !== "ALL") {{
+          if (formatDateOnly(pt.timestamp) !== selectedDateFilter) return false;
+        }}
+        return true;
+      }});
+    }}
+
+    function rebuildWeekdayFilterDropdown() {{
+      const sel = document.getElementById("weekdayFilterSelect");
+      const weekdayCounts = new Map();
+      allPoints.forEach((pt) => {{
+        const wd = formatWeekdayKh(pt.timestamp);
+        if (wd !== "-") {{
+          weekdayCounts.set(wd, (weekdayCounts.get(wd) || 0) + 1);
+        }}
+      }});
+
+      if (selectedWeekdayFilter !== "ALL" && !weekdayCounts.has(selectedWeekdayFilter)) {{
+        selectedWeekdayFilter = "ALL";
+      }}
+
+      sel.innerHTML = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "ALL";
+      allOpt.textContent = `ថ្ងៃទាំងអស់ (${{allPoints.length}} Pin)`;
+      sel.appendChild(allOpt);
+
+      // Order: ថ្ងៃច័ន្ទ .. ថ្ងៃអាទិត្យ
+      const orderedDays = [
+        "ថ្ងៃច័ន្ទ",
+        "ថ្ងៃអង្គារ",
+        "ថ្ងៃពុធ",
+        "ថ្ងៃព្រហស្បតិ៍",
+        "ថ្ងៃសុក្រ",
+        "ថ្ងៃសៅរ៍",
+        "ថ្ងៃអាទិត្យ"
+      ];
+
+      orderedDays.forEach((wd) => {{
+        const cnt = weekdayCounts.get(wd) || 0;
+        const opt = document.createElement("option");
+        opt.value = wd;
+        opt.textContent = `${{wd}} (${{cnt}} Pin)`;
+        sel.appendChild(opt);
+      }});
+
+      sel.value = selectedWeekdayFilter;
     }}
 
     function rebuildDateFilterDropdown() {{
       const sel = document.getElementById("dateFilterSelect");
+      const basePts = selectedWeekdayFilter === "ALL"
+        ? allPoints
+        : allPoints.filter((pt) => formatWeekdayKh(pt.timestamp) === selectedWeekdayFilter);
+
       const dateCounts = new Map();
-      allPoints.forEach((pt) => {{
-        const key = getDateKeyUtc7(pt.timestamp) || "មិនមានកាលបរិច្ឆេទ";
-        dateCounts.set(key, (dateCounts.get(key) || 0) + 1);
+      basePts.forEach((pt) => {{
+        const key = formatDateOnly(pt.timestamp);
+        if (key !== "-") {{
+          dateCounts.set(key, (dateCounts.get(key) || 0) + 1);
+        }}
       }});
 
       const sortedDates = Array.from(dateCounts.keys()).sort().reverse();
@@ -669,7 +766,7 @@ def _render_map_html(
       sel.innerHTML = "";
       const allOpt = document.createElement("option");
       allOpt.value = "ALL";
-      allOpt.textContent = `ថ្ងៃទាំងអស់ (${{allPoints.length}} Pin)`;
+      allOpt.textContent = `កាលបរិច្ឆេទទាំងអស់ (${{basePts.length}} Pin)`;
       sel.appendChild(allOpt);
 
       sortedDates.forEach((dKey) => {{
@@ -680,6 +777,15 @@ def _render_map_html(
       }});
 
       sel.value = selectedDateFilter;
+    }}
+
+    function onWeekdayFilterChange() {{
+      selectedWeekdayFilter = document.getElementById("weekdayFilterSelect").value;
+      selectedDateFilter = "ALL";
+      const filtered = getFilteredPoints();
+      selectedIdx = filtered.length > 0 ? filtered.length - 1 : -1;
+      cancelDirections(true);
+      renderMap(true, false);
     }}
 
     function onDateFilterChange() {{
@@ -763,11 +869,11 @@ def _render_map_html(
     function createUserArrowIcon(angleDeg) {{
       return L.divIcon({{
         className: "user-arrow-wrap",
-        iconSize: [36, 36],
-        iconAnchor: [18, 18],
+        iconSize: [38, 38],
+        iconAnchor: [19, 19],
         html:
           `<div class="user-arrow-badge" style="transform: rotate(${{angleDeg.toFixed(1)}}deg);">` +
-          `<svg class="user-arrow-svg" viewBox="0 0 24 24" fill="#2563eb" aria-hidden="true">` +
+          `<svg class="user-arrow-svg" viewBox="0 0 24 24" fill="#ffffff" aria-hidden="true">` +
           `<path d="M12 2L20.5 20.5L12 16L3.5 20.5L12 2Z"/>` +
           `</svg></div>`
       }});
@@ -785,7 +891,7 @@ def _render_map_html(
           icon,
           zIndexOffset: 950
         }})
-          .bindTooltip("ទិសដៅចលនារបស់អ្នក")
+          .bindTooltip("ទីតាំងរបស់អ្នក")
           .addTo(map);
       }}
       const locBtn = document.getElementById("myLocBtn");
@@ -861,11 +967,34 @@ def _render_map_html(
     }}
 
     function getPinColor(ts) {{
-      const h = getHourUtc7(ts);
+      const h = getHourLocal(ts);
       if (h >= 6 && h < 12) return "#ffffff";
       if (h >= 12 && h < 16) return "#facc15";
       if (h >= 16 && h < 18) return "#cbd5e1";
       return "#111827";
+    }}
+
+    function createTeardropPinIcon(fillColor, isSelected) {{
+      const isDark = fillColor === "#111827";
+      const iconPersonFill = isDark ? "#ffffff" : "#111827";
+      const strokeColor = isSelected ? "#2563eb" : (isDark ? "#111827" : "#475569");
+      const strokeWidth = isSelected ? "2.2" : "1.4";
+      const selClass = isSelected ? " selected" : "";
+
+      return L.divIcon({{
+        className: "teardrop-pin-wrap",
+        iconSize: [34, 42],
+        iconAnchor: [17, 40],
+        popupAnchor: [0, -38],
+        html:
+          `<div class="teardrop-pin-inner${{selClass}}">` +
+          `<svg width="32" height="40" viewBox="0 0 32 40" xmlns="http://www.w3.org/2000/svg">` +
+          `<path d="M16 1.5C8.544 1.5 2.5 7.544 2.5 15c0 10.125 13.5 23.5 13.5 23.5S29.5 25.125 29.5 15c0-7.456-6.044-13.5-13.5-13.5z" fill="${{fillColor}}" stroke="${{strokeColor}}" stroke-width="${{strokeWidth}}"/>` +
+          `<circle cx="16" cy="11.5" r="3.6" fill="${{iconPersonFill}}"/>` +
+          `<path d="M9.8 20.6c0-3.1 2.8-5.1 6.2-5.1s6.2 2 6.2 5.1v0.8H9.8v-0.8z" fill="${{iconPersonFill}}"/>` +
+          `</svg>` +
+          `</div>`
+      }});
     }}
 
     function extractFare(note) {{
@@ -891,18 +1020,20 @@ def _render_map_html(
       return raw;
     }}
 
-    function buildPinPopupHtml(pt, idx, total) {{
-      const dateStr = formatDateOnlyUtc7(pt.timestamp);
-      const timeStr = formatTimeOnlyUtc7(pt.timestamp);
+    // Shows ONLY: date, booking fare, time, weekday
+    function buildPinPopupHtml(pt) {{
+      const dateStr = formatDateOnly(pt.timestamp);
+      const timeStr = formatTimeOnly(pt.timestamp);
+      const weekdayStr = formatWeekdayKh(pt.timestamp);
       const formattedNote = formatAutoNote(pt.note);
       const fareText = formattedNote || "មិនទាន់កំណត់";
 
       return (
         `<div class="pin-popup-card">` +
-        `<div class="pin-popup-row"><b>Pin #${{idx + 1}} / ${{total}}</b></div>` +
         `<div class="pin-popup-row">📅 ថ្ងៃបរិច្ឆេទ៖ <b>${{escapeHtml(dateStr)}}</b></div>` +
         `<div class="pin-popup-fare">💵 តម្លៃកក់៖ ${{escapeHtml(fareText)}}</div>` +
         `<div class="pin-popup-row">🕒 ម៉ោង៖ <b>${{escapeHtml(timeStr)}}</b></div>` +
+        `<div class="pin-popup-row">🗓️ ថ្ងៃ៖ <b>${{escapeHtml(weekdayStr)}}</b></div>` +
         `</div>`
       );
     }}
@@ -959,10 +1090,11 @@ def _render_map_html(
         const isLast = idx === points.length - 1;
         const fare = extractFare(pt.note);
         const farePart = fare !== null ? ` | 💵 ${{fare.toLocaleString()}}៛` : "";
+        const wdPart = formatWeekdayKh(pt.timestamp) !== "-" ? ` | ${{formatWeekdayKh(pt.timestamp)}}` : "";
         const lastPart = isLast ? " [ចុងក្រោយ]" : "";
         const opt = document.createElement("option");
         opt.value = String(idx);
-        opt.textContent = `លំដាប់ #${{idx + 1}}/${{points.length}} |${{farePart}}${{lastPart}} | ${{pt.timestamp || "-"}}`;
+        opt.textContent = `លំដាប់ #${{idx + 1}}/${{points.length}} |${{farePart}}${{wdPart}}${{lastPart}} | ${{pt.timestamp || "-"}}`;
         sel.appendChild(opt);
       }});
       if (selectedIdx < 0 || selectedIdx >= points.length) {{
@@ -1006,7 +1138,8 @@ def _render_map_html(
         `<div>លំដាប់ Pin៖ #${{selectedIdx + 1}} / ${{points.length}} (ក្នុងផែនទី៖ ${{points.length}} Pin)</div>` +
         noteBadge +
         `<div>បូកដល់ Pin #${{selectedIdx + 1}}៖ ${{cumFare.toLocaleString()}}៛</div>` +
-        `<div>ថ្ងៃបរិច្ឆេទ៖ ${{escapeHtml(formatDateOnlyUtc7(pt.timestamp))}} · ម៉ោង៖ ${{escapeHtml(formatTimeOnlyUtc7(pt.timestamp))}}</div>` +
+        `<div>ថ្ងៃ៖ ${{escapeHtml(formatWeekdayKh(pt.timestamp))}} · ថ្ងៃបរិច្ឆេទ៖ ${{escapeHtml(formatDateOnly(pt.timestamp))}}</div>` +
+        `<div>ម៉ោង៖ ${{escapeHtml(formatTimeOnly(pt.timestamp))}}</div>` +
         `<div>កូអរដោនេ៖ ${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}</div>` +
         `<div>ចម្ងាយពីអ្នក៖ ${{distFromMe}}</div>`;
 
@@ -1120,6 +1253,7 @@ def _render_map_html(
         directionLine = null;
       }}
 
+      rebuildWeekdayFilterDropdown();
       rebuildDateFilterDropdown();
       rebuildDropdown(points);
       renderDetail();
@@ -1132,14 +1266,11 @@ def _render_map_html(
         const isSel = idx === selectedIdx;
         const color = getPinColor(pt.timestamp);
 
-        const m = L.circleMarker(ll, {{
-          radius: isSel ? 9 : 7,
-          color: isSel ? "#2563eb" : "#1e293b",
-          weight: isSel ? 3 : 1.5,
-          fillColor: color,
-          fillOpacity: 0.95
+        const m = L.marker(ll, {{
+          icon: createTeardropPinIcon(color, isSel),
+          zIndexOffset: isSel ? 600 : 200
         }})
-          .bindPopup(buildPinPopupHtml(pt, idx, points.length), {{
+          .bindPopup(buildPinPopupHtml(pt), {{
             closeButton: true,
             autoPan: false
           }})
@@ -1201,7 +1332,7 @@ def _render_map_html(
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `pins_user_${{TARGET_USER_ID || "all"}}_${{selectedDateFilter}}.json`;
+      a.download = `pins_user_${{TARGET_USER_ID || "all"}}_${{selectedWeekdayFilter}}_${{selectedDateFilter}}.json`;
       a.click();
       URL.revokeObjectURL(url);
       showToast("បានទាញយក JSON");
@@ -1264,6 +1395,7 @@ def _render_map_html(
       if (resp.ok && data.ok) {{
         allPoints = [];
         selectedIdx = 0;
+        selectedWeekdayFilter = "ALL";
         selectedDateFilter = "ALL";
         cancelDirections(true);
         renderMap(false, false);
